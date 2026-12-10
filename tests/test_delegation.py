@@ -761,3 +761,77 @@ def test_session_store_counts_failed_orbit_round_in_desktop_timeline(tmp_path, m
         assert changed.summary.round_count == 4
         assert [turn.round_index for turn in changed.updated_turns] == [1, 2, 3, 4]
         assert changed.updated_turns[-1].error_code == "thread_writer_busy"
+
+
+def test_read_prompt_decodes_utf8_stdin_even_under_gbk_text_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    from server.delegate_cli import _read_prompt
+
+    payload = "目标：使用简体中文审核方案，禁止乱码。\n".encode("utf-8")
+    fake_stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="gbk")
+    monkeypatch.setattr("server.delegate_cli.sys.stdin", fake_stdin)
+    args = parse_args(["--mode", "read-only"])
+    assert _read_prompt(args) == "目标：使用简体中文审核方案，禁止乱码。"
+
+
+def test_read_only_followup_reuses_existing_worktree_cwd(tmp_path: Path) -> None:
+    session_id = "aaaaaaaa-1111-2222-3333-444444444444"
+    data_dir = tmp_path / "plugin-data"
+    main_ws = tmp_path / "main-ws"
+    wt_dir = tmp_path / "existing-wt"
+    main_ws.mkdir()
+    wt_dir.mkdir()
+    fake_codex = _create_fake_codex_cmd(tmp_path, session_id)
+
+    store = DelegationStore(data_dir)
+    store.start_round(
+        run_id="run-wt-1",
+        session_id=session_id,
+        workspace_dir=str(main_ws),
+        prompt="第一轮 worktree 开发",
+        isolation_mode="worktree",
+        source_model="Gemini",
+        worktree_path=str(wt_dir),
+        worktree_branch="codex-orbit/run-wt-1",
+    )
+    store.update_round("run-wt-1", status="completed", ended=True)
+
+    # Dry-run read-only follow-up preserves existing worktree_path as exec_cwd.
+    code, plan = run_delegation(parse_args([
+        "--session-id", session_id,
+        "--mode", "read-only",
+        "--prompt", "第二轮只读复核",
+        "--data-dir", str(data_dir),
+        "--codex-bin", str(fake_codex),
+        "--dry-run",
+    ]))
+    assert code == 0
+    assert plan["isolation_mode"] == "read-only"
+    assert Path(plan["exec_cwd"]).resolve() == wt_dir.resolve()
+    assert Path(plan["worktree_path"]).resolve() == wt_dir.resolve()
+
+    # Panel follow-up passes main workspace as --cwd; read-only follow-up still reuses existing worktree_path.
+    panel_code, panel_plan = run_delegation(parse_args([
+        "--session-id", session_id,
+        "--cwd", str(main_ws),
+        "--mode", "read-only",
+        "--prompt", "面板第二轮只读复核",
+        "--data-dir", str(data_dir),
+        "--codex-bin", str(fake_codex),
+        "--dry-run",
+    ]))
+    assert panel_code == 0
+    assert Path(panel_plan["exec_cwd"]).resolve() == wt_dir.resolve()
+
+    # If the historical worktree directory was deleted, live read-only follow-up fails explicitly.
+    wt_dir.rmdir()
+    fail_code, fail_summary = run_delegation(parse_args([
+        "--session-id", session_id,
+        "--mode", "read-only",
+        "--prompt", "第二轮只读复核",
+        "--data-dir", str(data_dir),
+        "--codex-bin", str(fake_codex),
+        "--no-desktop-project-sync",
+    ]))
+    assert fail_code == 2
+    assert "Existing worktree directory does not exist" in fail_summary["error"]

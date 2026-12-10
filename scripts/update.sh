@@ -8,4 +8,4 @@ cd "$repo_root"
 echo "[Codex Orbit] Pulling latest changes from origin..."
 git pull --ff-only
 
-exec "$script_dir/install.sh" "$@"
+exec sh "$script_dir/install.sh" "$@"

@@ -1,70 +1,78 @@
-> **Personal Fork (`dud30112/agy-codex-orbit`)**: Customized for explicit-only triggering, read-only plan/code cross-review, automatic global `GEMINI.md` rule sync, and one-command Windows/Unix updates (`scripts\install.cmd` / `scripts\update.cmd`). See [FORK_GUIDE.md](./FORK_GUIDE.md) for two-PC setup and upstream sync instructions.
-
 <div align="center">
   <img src="./assets/logo.svg" alt="Codex Orbit logo" width="64" height="64" />
-  <h1>Codex Orbit</h1>
+  <h1>Codex Orbit（个人定制版）</h1>
   <p>
-    <strong>Delegate tasks from Antigravity to local Codex and follow them in a side panel.</strong>
+    <strong>在用户显式触发时，让 Antigravity 以简体中文调用本地 Codex 做方案/代码交叉审核，并在侧边面板长期留存会话。</strong>
   </p>
   <p>
-    <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · <a href="./README.zh-TW.md">繁體中文</a> · <a href="./README.ja.md">日本語</a>
-  </p>
-  <p>
-    <a href="#how-it-works"><img src="https://img.shields.io/badge/Antigravity-2.0%20MCP%20App-2563eb?style=flat-square" height="20" alt="Antigravity 2.0 MCP App" /></a> <a href="#quick-start"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square" height="20" alt="Windows | macOS | Linux" /></a> <a href="#features"><img src="https://img.shields.io/badge/Version-0.1.0-0ea5e9?style=flat-square" height="20" alt="Version 0.1.0" /></a> <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" height="20" alt="MIT License" /></a> <a href="https://github.com/LIU423/agy-codex-orbit/actions/workflows/ci.yml"><img src="https://github.com/LIU423/agy-codex-orbit/actions/workflows/ci.yml/badge.svg?branch=main" height="20" alt="CI" /></a>
+    <a href="#工作原理"><img src="https://img.shields.io/badge/Antigravity-2.0%20MCP%20App-2563eb?style=flat-square" height="20" alt="Antigravity 2.0 MCP App" /></a>
+    <a href="#快速开始"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square" height="20" alt="Windows | macOS | Linux" /></a>
+    <a href="#主要功能"><img src="https://img.shields.io/badge/Version-0.1.0-0ea5e9?style=flat-square" height="20" alt="Version 0.1.0" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" height="20" alt="MIT License" /></a>
+    <a href="https://github.com/dud30112/agy-codex-orbit/actions/workflows/ci.yml"><img src="https://github.com/dud30112/agy-codex-orbit/actions/workflows/ci.yml/badge.svg?branch=main" height="20" alt="CI" /></a>
   </p>
 </div>
 
-**Codex Orbit** is an MCP App plugin for Google Antigravity 2.0. It lets Gemini hand off coding, debugging, review, and web research tasks to your local **OpenAI Codex CLI**, while giving you a side panel to follow progress, check 5h/7d quota, and send follow-ups directly to Codex.
+> **个人 Fork 定制说明**：本仓库维护于 [`dud30112/agy-codex-orbit`](https://github.com/dud30112/agy-codex-orbit)，核心定制为：**仅用户显式触发调用 Codex**、**Antigravity 与 Codex 全程简体中文通信**、**默认 `--mode read-only` 交叉审核并长期留存 `session_id`**，并支持两台电脑一键安装与同步更新（详见 [FORK_GUIDE.md](./FORK_GUIDE.md)）。
 
-![Codex Orbit demo](./assets/screenshots/codex-orbit-demo.gif)
+**Codex Orbit** 是 Google Antigravity 2.0 的 MCP App 插件。它让你可以在需要时显式调用本地 **OpenAI Codex CLI** 进行方案评审、代码交叉审查或有界委托，同时在 Antigravity 侧边面板实时查看进度、查询 5h/7d 额度，并随时直接向 Codex 追问。
+
+![Codex Orbit 演示](./assets/screenshots/codex-orbit-demo.gif)
 
 ---
 
-## Quick Start
+## 快速开始
 
-### Prerequisites
+### 前置条件
 - **Google Antigravity 2.0**
 - Git
-- **A local Codex executable**, signed in. The standalone CLI works, as does the executable bundled with Codex Desktop or the VS Code extension if Orbit can find it.
-- **Python 3.11+** *(Node.js is not required)*
+- 本机已安装并登录 **Codex CLI**（`codex`）
+- **Python 3.11+** *（无需安装 Node.js）*
 
-### Install from Antigravity
+### 用 Antigravity 自动安装
 
-Paste this into an Antigravity chat:
+把下面这段提示词粘贴到 Antigravity 对话中：
 
 ```text
-Follow the Quick Start at https://github.com/LIU423/agy-codex-orbit to install and check Codex Orbit v0.1.0 on this computer. Run the steps yourself and let me know only if you need me to do something.
+请按 https://github.com/dud30112/agy-codex-orbit 的快速开始步骤，在这台电脑上安装并检查 Codex Orbit。请直接执行，只有需要我操作时再告诉我。
 ```
 
-### Install manually
+### 手动安装
 
-**Windows (PowerShell):**
+**Windows（CMD / PowerShell）：**
 ```powershell
-git clone --branch v0.1.0 https://github.com/LIU423/agy-codex-orbit.git
+git clone https://github.com/dud30112/agy-codex-orbit.git
 cd agy-codex-orbit
-.\scripts\install.ps1
+.\scripts\install.cmd
 ```
-> Pass `-PythonBin C:\Path\To\python.exe` if `python` is not on `PATH`.
+> 若默认 `python` 不在 `PATH` 中，安装脚本会自动探测 `py -3` 与 `uv` 管理的 Python 3.11+；也可手动指定路径：
+> - **CMD**：`set "PYTHON_BIN=C:\Path\To\python.exe" && scripts\install.cmd`
+> - **PowerShell**：`$env:PYTHON_BIN = "C:\Path\To\python.exe"; .\scripts\install.cmd`
 
-**macOS / Linux:**
+**macOS / Linux：**
 ```bash
-git clone --branch v0.1.0 https://github.com/LIU423/agy-codex-orbit.git
+git clone https://github.com/dud30112/agy-codex-orbit.git
 cd agy-codex-orbit
 ./scripts/install.sh
 ```
-> Pass `PYTHON_BIN=/path/to/python3 ./scripts/install.sh` to use a specific Python binary.
+> 如需指定 Python 路径，执行 `PYTHON_BIN=/path/to/python3 ./scripts/install.sh`。
 
-The installer copies the plugin to `~/.gemini/config/plugins/agy-codex-orbit/`, sets up an isolated `.venv`, writes `mcp_config.json`, and runs `--doctor` automatically. Reload plugins or restart Antigravity if **Codex Orbit** does not show up right away.
+安装脚本会自动完成：
+1. 将插件复制到 `~/.gemini/config/plugins/agy-codex-orbit/` 并创建独立 `.venv`；
+2. 生成 `mcp_config.json` 并运行 `--doctor` 环境自检；
+3. 自动将**显式触发 + 简体中文发送 + 默认只读审核**规则受管块同步到全局 `~/.gemini/config/GEMINI.md`。
+
+多机同步更新直接运行 `.\scripts\update.cmd`（Windows）或 `./scripts/update.sh`（macOS / Linux），详见 [FORK_GUIDE.md](./FORK_GUIDE.md)。
 
 <details>
-<summary>Run diagnostics manually (<code>--doctor</code>)</summary>
+<summary>手动运行环境自检（<code>--doctor</code>）</summary>
 
-In the UI: click **⚙** in the topbar → **Run check**.
+在面板中：点击顶栏 **⚙** → **运行自检**。
 
-In a terminal:
+在终端中：
 ```powershell
 # Windows
-& "$HOME/.gemini/config/plugins/agy-codex-orbit/.venv/Scripts/python.exe" -u "$HOME/.gemini/config/plugins/agy-codex-orbit/server/delegate_cli.py" --doctor
+& "$HOME/.gemini/config/plugins/agy-codex-orbit/.venv/Scripts/python.exe" -X utf8 -u "$HOME/.gemini/config/plugins/agy-codex-orbit/server/delegate_cli.py" --doctor
 ```
 ```bash
 # macOS / Linux
@@ -74,168 +82,97 @@ In a terminal:
 
 ---
 
-## How It Works
+## 工作原理
 
-Gemini hands the task to local Codex (`codex exec` / `codex exec resume`) and gets a short JSON summary when the turn ends. The Orbit panel reads live logs and quota and sends follow-ups without routing them through Gemini. The Gemini handoff and summary still use Gemini context; Codex runs use your Codex quota.
-
-Live quota comes from your local Codex sign-in. If Orbit can't fetch it, the panel shows the last quota reading found in local logs.
+仅当你明确点名调用 Codex 时，Antigravity 才会通过本地 `codex exec` / `codex exec resume` 发起任务，并在回合结束后收回一段精简 JSON 摘要。实时日志、额度查询和手动追问都在 **Codex Orbit** 面板内完成，不消耗 Antigravity 模型上下文。
 
 ```mermaid
 flowchart TB
   G["Gemini (Antigravity)"]
-  C["Local Codex CLI"]
-  S["Local Logs & Quota"]
-  P["Codex Orbit Panel"]
+  C["本地 Codex CLI"]
+  S["本地日志与额度"]
+  P["Codex Orbit 面板"]
 
-  G -->|"Task brief"| C
-  C -->|"Compact JSON result"| G
-  C -->|"Session logs"| S
-  S -->|"Panel reads logs and quota"| P
-  P -->|"Direct follow-up"| C
-  P -.->|"Optional summary"| G
+  G -->|"简体中文五段式简报"| C
+  C -->|"精简 JSON 摘要"| G
+  C -->|"写入会话日志"| S
+  S -->|"面板读取日志与额度"| P
+  P -->|"用户随时直接追问"| C
+  P -.->|"按需回传摘要"| G
 ```
 
-### What gets passed between Gemini and Codex?
+### Antigravity 与 Codex 之间会传什么？
 
-Gemini sends the local Codex CLI a five-part brief: **Goal**, **Context & Contracts**, **Boundaries**, **Evidence**, and **Definition of Done**. Decisions that still matter can go into the context or become explicit constraints. The full Gemini chat is not sent.
-
-At the end of the run, Orbit returns a short JSON result to Gemini. The side panel follows the local session logs separately. A follow-up can resume the same Codex session with just the new instructions.
-
-<details>
-<summary>Example: a read-only README review</summary>
-
-In this Windows run, we ruled out installing or running the app before asking Gemini to delegate. The request to delegate didn’t repeat that decision, but Gemini included it under **Boundaries**.
-
-![Handoff flow with a brief, a read-only Codex run, progress in the Orbit panel, and a JSON result](./assets/screenshots/orbit-handoff-flow.gif)
-
-**Gemini → Codex** (actual brief; local path omitted)
-
-```text
-Goal: Perform a static, read-only source review of the repository's current README to verify whether its handoff diagram matches the actual implementation.
-
-Context & Contracts:
-- Workspace: [local path omitted]
-- Locate the handoff diagram in README.md (and check if any related README files exist, focusing on the current README's handoff diagram).
-- Trace each participant, arrow, command, MCP call, state/file, and step in the diagram against the actual source files in the repository.
-
-Boundaries (Do Not Touch):
-- Strictly read-only static source review.
-- Do NOT modify any files.
-- Do NOT install packages, run setup scripts, or launch/run the app.
-
-Evidence:
-- Cite exact file paths, line numbers/ranges, symbol names, CLI flags, and MCP tool names/arguments observed in the source files.
-
-Definition of Done & Review Criteria:
-- Provide a clear verdict (matches / partially matches / diverges).
-- Break down each part of the README handoff diagram and state whether it matches the implementation, citing the exact source evidence.
-- Highlight any discrepancies, outdated labels, missing steps, or inaccuracies.
-```
-
-**Orbit → Gemini** (selected fields; summary shortened)
-
-```json
-{
-  "status": "completed",
-  "isolation_mode": "read-only",
-  "changed_files": [],
-  "final_summary": "## Verdict: Partially matches"
-}
-```
-
-</details>
+Antigravity 会使用**简体中文**编写五段式任务简报：**目标**、**上下文与契约**、**边界（禁止改动）**、**证据**和**完成标准与输出要求**，不会把整段聊天历史倾倒过去。运行结束后返回精简 JSON 结果，并保留 `session_id`，后续可在同一会话中做多轮复核，或直接在右侧 **Codex Orbit** 面板继续与 Codex 对话。
 
 ---
 
-## Features
+## 主要功能
 
-### Live Panel & 52-Week Activity
-- **Sidebar & Direct Follow-up**: Docked in both the left sidebar and right auxiliary pane, focusing active runs automatically. In the narrow side pane, the session list collapses into a drawer and a direct Codex follow-up input stays at the bottom.
-- **Usage History**: Combines Antigravity-delegated runs and direct local Codex sessions into a 52-week heatmap (filterable by source and tokens/sessions, with a click through to each day's sessions), model breakdown, active streaks, and most-edited files.
-- **Session View**: Collapsible prompts, reasoning summaries, Markdown output, collapsed command logs, and changed files you can click to open in Antigravity.
+### 实时面板与 52 周统计
+- **侧栏查看与直接追问**：支持左侧栏与右侧辅助栏，运行中的任务自动聚焦；底部固定提供 Codex 直接追问输入框，你无需经过 Antigravity 也能随时单独和 Codex 对话。
+- **用量与热力图**：合并展示 Antigravity 委派任务与本地直接运行的 Codex 会话，提供 52 周热力图、模型分布、连续活跃天数和高频改动文件统计。
+- **会话阅读**：支持折叠 Prompt 与思考摘要、渲染 Markdown、默认折叠命令输出，改动文件点击即可在 Antigravity 中打开。
 
 <p align="center">
-  <img src="./assets/screenshots/sidepane-followup.png" width="380" alt="Codex Orbit side pane with direct follow-up input" />
+  <img src="./assets/screenshots/sidepane-followup.png" width="380" alt="Codex Orbit 侧边栏与底部直接追问输入框" />
 </p>
 
-### Model routing by remaining quota
-Switch modes from the topbar or in chat. The bundled `codex-delegation` Skill guides Gemini on when to delegate. Both the **default** (`gpt-6.2-sol`) and **escalation** (`gpt-6.2-astra`) models can be changed in **⚙ Settings** from your local `~/.codex/models_cache.json`.
+### 按剩余额度路由模型
+随附的 `codex-delegation` Skill 负责模型路由与审核约束，可在顶栏或对话中随时切换模式。**默认模型**（`gpt-6.2-sol`）与**升级模型**（`gpt-6.2-astra`）均可在 **⚙ 设置** 中从 `~/.codex/models_cache.json` 自由选择。
 
-| Task Tier | `Eco` (`silent_low_cost`) | `Balanced` (`ask`, default) | `Max` (`silent_best`) |
+| 任务难度 | 节能 (`silent_low_cost`) | 均衡 (`ask`，默认) | 极致 (`silent_best`) |
 | :--- | :--- | :--- | :--- |
-| **Light** | Default model (`low`/`medium`) | Default model (`medium`) | Default model (`medium`) |
-| **Standard** | Default model (`medium`) | Default model (`medium` review / `high` code) | Escalation model (`high`) * |
-| **Complex** | Default model (`high`) | **Asks first with live 5h/7d quota** | Escalation model (`xhigh`) * |
+| **轻量** | 默认模型 (`low`/`medium`) | 默认模型 (`medium`) | 默认模型 (`medium`) |
+| **常规** | 默认模型 (`medium`) | 默认模型 (`medium` 审查 / `high` 编码) | 升级模型 (`high`) * |
+| **复杂** | 默认模型 (`high`) | **展示实时 5h/7d 额度并请用户确认** | 升级模型 (`xhigh`) * |
 
-*\* **Low-quota step-down** (default `< 15%` 5h remaining, configurable `5%–50%`): `Max` steps down to the default model while keeping the target reasoning effort; `Balanced` warns before escalating; the topbar quota badge turns amber/red.*
+*\* **低额度自动降级**（默认 5h 剩余 `< 15%` 触发，可在 `5%–50%` 调节）：`极致` 模式自动回落至默认模型并保留目标推理强度；`均衡` 模式在升级确认时给出低配额提醒。*
 
-### Workspace Modes, Web Search & Process Control
-- **Shared workspace (`workspace-write`, default)**: Codex edits directly in your active folder for sequential handoffs—no merge needed.
-- **Read-only (`read-only`)**: Review diffs or audit code without modifying files.
-- **Git worktree (`worktree`)**: Creates an isolated worktree per session under `${PLUGIN_DATA}/worktrees`, reuses it across resumed turns, and cleans up idle worktrees via **⚙ Settings → Prune idle worktrees** or `--prune-worktrees`.
-- **Web search (`--web-search`)**: Runs Codex's native `--search` tool in Git or non-Git directories and writes cited Markdown reports.
-- **Stop & handoff**: Terminate the child process tree of any managed run from the panel, or send a concise round/session summary back to Gemini when needed.
-
-### Codex Desktop Sync
-Orbit adds an `agy: ` prefix to delegated sessions and links them to the workspace project. In compatible Codex Desktop setups, you can open the session there and pick up where it left off.
+### 工作区模式、联网搜索与进程控制
+- **只读审查（`read-only`，审核场景默认）**：独立核查方案或未提交改动，绝不修改任何文件；对已有 `worktree` 会话只读复核时也会自动沿用原 worktree 目录。
+- **同目录协作（`workspace-write`，仅显式要求写代码时使用）**：在当前工作区直接修改文件，适合串行交接。
+- **Git worktree（`worktree`）**：在 `${PLUGIN_DATA}/worktrees` 为并行任务创建隔离目录，支持多轮复用与 `--prune-worktrees` 一键清理。
+- **联网搜索（`--web-search`）**：调用 Codex 原生 `--search` 能力进行实时外部技术调研。
+- **停止与摘要回传**：可从面板一键终止运行中的进程树，或将摘要回传给 Antigravity。
 
 ---
 
-## Example Prompts
+## 对话示例（仅显式点名时触发）
 
-Ask Gemini in Antigravity:
-
-- **Backend + Frontend split**: *"Let Codex implement the `/api/webhooks` signature validator and pytest suite in this workspace, then wire up the settings form in the frontend."*
-- **Read-only review**: *"Have Codex review my uncommitted changes in read-only mode for race conditions and missing error handling."*
-- **Parallel worktree**: *"Delegate the parser refactor to Codex in an isolated git worktree while we keep working on the UI here."*
-- **Web research**: *"Use Codex with web search to check the latest MCP Apps spec changes and write a cited summary to `research/mcp-apps.md`."*
+- **方案审核**：*「让 Codex 以只读模式审核一下你刚才提出的方案，看看有哪些遗漏假设或边界风险。」*
+- **代码交叉审核**：*「调用 Codex 交叉审核当前未提交改动，重点排查竞态和异常处理。」*
+- **复用会话二轮复核**：*「让 Codex 在刚才的会话里用中文复核一下这些修复。」*
+- **显式委托写代码**：*「把 `/api/webhooks` 的验签逻辑和 pytest 单测交给 Codex 写，写完后你再接前端。」*
 
 ---
 
-## Configuration
+## 配置
 
-Settings are saved in `${PLUGIN_DATA}/settings.json` and can be changed in **⚙ Settings** or via `delegate_cli.py`:
+设置保存在 `${PLUGIN_DATA}/settings.json`，可在 **⚙ 设置** 或通过 `delegate_cli.py` 修改：
 
-| CLI Flag | Default | Description |
+| CLI 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--set-routing-mode` | `ask` | `silent_low_cost` (Eco), `ask` (Balanced), `silent_best` (Max) |
-| `--set-default-model` | `gpt-6.2-sol` | Default model slug (`""` to reset) |
-| `--set-escalation-model` | `gpt-6.2-astra` | Escalation model slug for complex/Max tasks (`""` to reset) |
-| `--set-quota-guardrail` | `on` | `on` / `off` for 5h low-quota step-down |
-| `--set-quota-threshold` | `15` | 5h remaining quota threshold percentage (`5`–`50`) |
-| `--get-settings` / `--doctor` / `--prune-worktrees` | — | Print settings, run diagnostics, or remove idle worktrees |
+| `--set-routing-mode` | `ask` | `silent_low_cost`（节能）、`ask`（均衡）、`silent_best`（极致） |
+| `--set-default-model` | `gpt-6.2-sol` | 默认模型（传 `""` 恢复默认） |
+| `--set-escalation-model` | `gpt-6.2-astra` | 复杂/极致模式升级模型（传 `""` 恢复默认） |
+| `--set-quota-guardrail` | `on` | `on` / `off`，开关 5h 低额度降级 |
+| `--set-quota-threshold` | `15` | 5h 剩余额度触发阈值百分比（`5`–`50`） |
+| `--get-settings` / `--doctor` / `--prune-worktrees` | — | 查看设置、运行环境自检、清理空闲 worktree |
 
-### Environment Variables
-- `CODEX_ORBIT_CODEX_BIN`: Path to `codex` / `codex.exe` if it is not on `PATH`.
-- `CODEX_HOME`: Override Codex home directory (default: `~/.codex`).
-- `CODEX_ORBIT_DATA_DIR`: Override plugin data directory.
-
----
-
-## Troubleshooting
-
-- **`codex_cli` check fails**: Make sure Codex CLI is installed and signed in (`codex`), or set `CODEX_ORBIT_CODEX_BIN`.
-- **Quota shows a cached fallback**: Live quota uses `codex app-server`; when offline or signed out, Codex Orbit reads `rate_limits` from the latest local session log instead.
-- **New project missing in Codex Desktop**: If Codex Desktop was already open during the first delegated run, restart it to refresh newly created projects.
-- **Local checkout development**: Run `.\scripts\dev-link.ps1` (Windows) or `./scripts/dev-link.sh` (macOS/Linux). See [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md).
+### 环境变量
+- `CODEX_ORBIT_CODEX_BIN`：`codex` 不在 `PATH` 中时显式指定路径。
+- `CODEX_HOME`：覆盖 Codex 配置目录（默认 `~/.codex`）。
+- `CODEX_ORBIT_DATA_DIR`：覆盖插件数据目录。
 
 ---
 
-## Development & Testing
+## 常见问题
 
-For UI builds (`ui/`), dev-linking (`dev-link.ps1` / `dev-link.sh`), and running tests (`pytest -v`), see [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md).
+- **`codex_cli` 检查失败**：确认本机已安装并登录 Codex CLI（`codex`），或设置 `CODEX_ORBIT_CODEX_BIN`。
+- **额度显示来自本地缓存**：实时额度优先通过 `codex app-server` 获取；离线或未登录时会自动读取本地会话日志中的最近一次 `rate_limits`。
+- **本地开发与测试**：详见 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md) 与 [FORK_GUIDE.md](./FORK_GUIDE.md)。
 
-Hot-reload the MCP server from an Antigravity terminal:
-- **Windows**: `.\scripts\refresh-mcp.ps1`
-- **macOS / Linux**: `./scripts/refresh-mcp.sh`
-
-## Roadmap
-
-- Publish to PyPI for one-command setup with `uvx` or `pipx`.
-- Review Git worktree diffs in the panel and merge, discard, or clean up with one click.
-- Add per-task timeouts, step/budget limits, and live controls to stop or steer delegated tasks.
-- Support pluggable adapters beyond Antigravity and Codex, including Claude Code and generic MCP clients.
-
-## License
+## 开源协议
 
 [MIT](./LICENSE)

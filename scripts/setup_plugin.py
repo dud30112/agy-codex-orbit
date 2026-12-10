@@ -16,9 +16,11 @@ from pathlib import Path
 
 _RULE_BEGIN = "<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->"
 _RULE_END = "<!-- END CODEX_ORBIT_EXPLICIT_RULE -->"
-_LEGACY_RULE_RE = re.compile(
-    r"\n*## (?:\d+\.\s*)?Codex Orbit 显式触发与交叉审核规范[\s\S]*?(?=\n## |\Z)"
+_LEGACY_HEADING_RE = re.compile(
+    r"^ {0,3}## (?:\d+\.\s*)?Codex Orbit 显式触发与交叉审核规范\s*$"
 )
+_ATX_SECTION_BOUNDARY_RE = re.compile(r"^ {0,3}#{1,2}(?:\s|$)")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)\s*$")
 
 
 def _unlink_managed_link(path: Path) -> None:
@@ -63,6 +65,60 @@ def _write_mcp_config(
         temp_path.unlink(missing_ok=True)
 
 
+def _atomic_write_text(target: Path, content: str) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _is_indented_code(line: str) -> bool:
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+        if col >= 4:
+            return True
+    return False
+
+
+def _update_fence_state(line: str, active_fence: tuple[str, int] | None) -> tuple[str, int] | None:
+    if _is_indented_code(line):
+        return active_fence
+    stripped = line.lstrip(" ")
+    for char in ("`", "~"):
+        if stripped.startswith(char * 3):
+            length = len(stripped) - len(stripped.lstrip(char))
+            rest = stripped[length:].strip()
+            if active_fence is None:
+                if char == "`" and "`" in rest:
+                    return None
+                return (char, length)
+            if active_fence[0] == char and length >= active_fence[1] and not rest:
+                return None
+    return active_fence
+
+
 def sync_global_rules(repo_root: Path, gemini_md_path: Path | None = None) -> bool:
     """Idempotently sync the explicit-only Codex Orbit rule block into global GEMINI.md."""
     template_path = repo_root / "scripts" / "codex-orbit-explicit-rule.md"
@@ -76,23 +132,89 @@ def sync_global_rules(repo_root: Path, gemini_md_path: Path | None = None) -> bo
     target.parent.mkdir(parents=True, exist_ok=True)
     existing = target.read_text(encoding="utf-8") if target.is_file() else ""
 
-    begin_idx = existing.find(_RULE_BEGIN)
-    end_idx = existing.find(_RULE_END, begin_idx) if begin_idx != -1 else -1
-    if begin_idx != -1 and end_idx != -1:
-        end_idx += len(_RULE_END)
-        updated = existing[:begin_idx] + managed_block + existing[end_idx:]
-    elif _LEGACY_RULE_RE.search(existing):
-        updated = _LEGACY_RULE_RE.sub(f"\n\n{managed_block}", existing, count=1)
-    elif existing.strip():
-        updated = existing.rstrip() + f"\n\n{managed_block}\n"
+    lines = existing.splitlines(keepends=True)
+    active_fence: tuple[str, int] | None = None
+    begin_lines: list[int] = []
+    end_lines: list[int] = []
+    prose_mask: list[bool] = []
+    inline_marker_found = False
+
+    for idx, line in enumerate(lines):
+        next_fence = _update_fence_state(line, active_fence)
+        is_prose = active_fence is None and next_fence is None and not _is_indented_code(line)
+        prose_mask.append(is_prose)
+        if is_prose:
+            stripped = line.strip()
+            if stripped == _RULE_BEGIN:
+                begin_lines.append(idx)
+            elif stripped == _RULE_END:
+                end_lines.append(idx)
+            elif _RULE_BEGIN in line or _RULE_END in line:
+                inline_marker_found = True
+        active_fence = next_fence
+
+    if active_fence is not None:
+        raise ValueError(f"Unclosed fenced code block in {target}; refusing to sync Codex Orbit rule.")
+
+    if begin_lines or end_lines:
+        if inline_marker_found or len(begin_lines) != 1 or len(end_lines) != 1 or begin_lines[0] >= end_lines[0]:
+            raise ValueError(f"Malformed or duplicate Codex Orbit rule markers in {target}")
+        prefix = "".join(lines[: begin_lines[0]])
+        suffix = "".join(lines[end_lines[0] + 1 :])
+        updated = prefix + managed_block + "\n" + suffix
+    elif inline_marker_found:
+        raise ValueError(f"Malformed inline Codex Orbit rule markers in {target}")
     else:
-        updated = managed_block + "\n"
+        legacy_start = next(
+            (
+                idx
+                for idx, line in enumerate(lines)
+                if prose_mask[idx] and _LEGACY_HEADING_RE.match(line.rstrip("\r\n"))
+            ),
+            None,
+        )
+        if legacy_start is not None:
+            legacy_end = len(lines)
+            for idx in range(legacy_start + 1, len(lines)):
+                if not prose_mask[idx]:
+                    continue
+                current = lines[idx].rstrip("\r\n")
+                if _ATX_SECTION_BOUNDARY_RE.match(current):
+                    legacy_end = idx
+                    break
+                if (
+                    current.strip()
+                    and idx + 1 < len(lines)
+                    and prose_mask[idx + 1]
+                    and _SETEXT_UNDERLINE_RE.match(lines[idx + 1].rstrip("\r\n"))
+                ):
+                    heading_start = idx
+                    while heading_start > legacy_start + 1:
+                        prev = lines[heading_start - 1].rstrip("\r\n")
+                        if (
+                            not prose_mask[heading_start - 1]
+                            or not prev.strip()
+                            or _ATX_SECTION_BOUNDARY_RE.match(prev)
+                            or _SETEXT_UNDERLINE_RE.match(prev)
+                        ):
+                            break
+                        heading_start -= 1
+                    legacy_end = heading_start
+                    break
+            prefix = "".join(lines[:legacy_start]).rstrip()
+            suffix = "".join(lines[legacy_end:]).lstrip("\r\n")
+            parts = [part for part in (prefix, managed_block, suffix.rstrip("\r\n")) if part]
+            updated = "\n\n".join(parts) + "\n"
+        elif existing.strip():
+            updated = existing.rstrip() + f"\n\n{managed_block}\n"
+        else:
+            updated = managed_block + "\n"
 
     if not updated.endswith("\n"):
         updated += "\n"
 
     if updated != existing:
-        target.write_text(updated, encoding="utf-8")
+        _atomic_write_text(target, updated)
         print(f"Synced explicit-only rule to {target}.", flush=True)
     return True
 

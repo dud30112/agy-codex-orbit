@@ -277,6 +277,13 @@ def _read_prompt(args: argparse.Namespace) -> str:
     if args.prompt is not None and args.prompt != "-":
         return args.prompt.strip()
     if not sys.stdin.isatty():
+        buffer = getattr(sys.stdin, "buffer", None)
+        if buffer is not None:
+            raw = buffer.read()
+            try:
+                return raw.decode("utf-8-sig").strip()
+            except UnicodeDecodeError:
+                return raw.decode(sys.stdin.encoding or "utf-8", errors="replace").strip()
         return sys.stdin.read().strip()
     return ""
 
@@ -498,6 +505,21 @@ def _execute_delegation(
                 exec_cwd = worktree_path
             except RuntimeError as exc:
                 return 2, {"status": "failed", "error": str(exc)}
+    elif (
+        isolation_mode == "read-only"
+        and existing_rec is not None
+        and existing_rec.worktree_path
+        and (
+            not args.cwd
+            or workspace_dir == Path(existing_rec.workspace_dir).expanduser().resolve()
+        )
+    ):
+        existing_wt = Path(existing_rec.worktree_path).expanduser().resolve()
+        if not args.dry_run and not existing_wt.is_dir():
+            return 2, {"status": "failed", "error": f"Existing worktree directory does not exist: {existing_wt}"}
+        worktree_path = existing_wt
+        worktree_branch = existing_rec.worktree_branch
+        exec_cwd = existing_wt
 
     skip_git_check = not _is_git_repo(exec_cwd) if not args.dry_run else False
     tmp_dir = Path(tempfile.mkdtemp(prefix="codex-orbit-"))
@@ -1001,6 +1023,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        with suppress(OSError, ValueError):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     code, summary = run_delegation(args)
     if summary.get("status") == "needs_confirmation":

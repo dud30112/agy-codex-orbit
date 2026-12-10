@@ -1,137 +1,138 @@
 ---
 name: codex-delegation
 description: >-
-  Explicit-only Codex cross-review and delegation workflow via Codex Orbit.
-  NEVER activate proactively or auto-delegate backend/coding/debugging tasks on your own.
-  Activate ONLY when the user explicitly names Codex in their message (e.g., "让 Codex 审方案",
-  "让 Codex 交叉审核", "调用 Codex 复核", "交给 Codex 写"). Defaults to read-only review
-  and preserves session_id for long-term multi-turn follow-ups in Codex Orbit.
+  仅限用户显式触发的 Codex Orbit 交叉审核与委托工作流。平时严禁主动调用或自动委派前后端/调试任务；
+  仅在用户明确点名 Codex（如“让 Codex 审方案”、“让 Codex 交叉审核”、“用 Codex 复核”、“交给 Codex 写”）时激活。
+  向 Codex 发送的所有简报、追问与标题必须使用简体中文，默认只读审核并长期保留 session_id 以便在 Codex Orbit 面板续聊。
 ---
 
 # Codex 显式交叉审核与委托工作流 (Explicit-Only Codex Orbit Workflow)
 
 本 Skill 用于在**用户明确点名调用 Codex** 时，通过本地 OpenAI Codex CLI 与 **Codex Orbit** 侧边栏面板进行**方案审核、代码交叉审核**或有界委托。
 
-> **硬性触发边界（Explicit-Only Gate）**
+> **硬性触发与语言边界（Explicit-Only & Chinese-Only Gate）**
 > 1. **严禁主动或自动委派**：日常所有开发、调试、测试、前端/后端改动均由 Antigravity 自己独立完成。**绝对禁止**以“这是后端任务/复杂任务”为由擅自调用 `delegate_cli.py` 或 `orbit_create_session` / `orbit_send_followup`。
 > 2. **仅在用户显式声明时触发**：只有当用户在当前消息中明确要求调用 Codex（如“让 Codex 审一下方案”、“用 Codex 做交叉审核”、“让 Codex 接着复核”或明确指令派活给 Codex）时才允许启动。
-> 3. **审核优先与会话留存**：用于“审核 Antigravity 方案”或“交叉审核”时，必须强制使用 `--mode read-only`，并在结束后向用户明确汇报留存的 `session_id`（同时在右侧 **Codex Orbit** 面板持久留存，用户亦可随时自己在面板新建或追问 Codex，无需经过 Antigravity）。
+> 3. **全程必须使用简体中文发送消息（严禁使用英文）**：Antigravity 发送给 Codex 的所有首轮简报、多轮追问（Follow-up）、上下文描述及 `--title` 会话标题，**必须全部使用简体中文编写，禁止使用英文**（代码标识符、文件路径、命令行参数、原始报错片段以及待核查的原文引述/测试输入/协议字面量除外）；同时在简报末尾明确要求 Codex **全程使用简体中文输出回复与评审结论**。
+> 4. **审核优先与会话留存**：用于“审核 Antigravity 方案”或“交叉审核”时，必须强制使用 `--mode read-only`，并在结束后向用户明确汇报留存的 `session_id`（同时在右侧 **Codex Orbit** 面板持久留存，用户亦可随时自己在面板新建或追问 Codex，无需经过 Antigravity）。
 
-Always read [references/model_profile.md](references/model_profile.md) before drafting a delegation or review brief. **Never** run web searches for model benchmarks during routine calls; only refresh `references/model_profile.md` when the user explicitly tells you the target model has updated.
+在起草简报前，务必先阅读 [references/model_profile.md](references/model_profile.md)。常规调用期间**严禁**执行联网搜索刷新模型基准；仅当用户明确告知目标模型已更新时才刷新该画像文档。
 
 ## 1. 触发模式、角色分工与 3-Mode 路由策略
 
 1. **审核优先（Review-First）与用户显式指令优先**：
-   - **方案审核（Plan / Design Review）**：用户要求 Codex 审核 Antigravity 提出的方案时，使用 `--mode read-only`。在简报中客观给出拟定方案、目标边界、关联文件路径与潜在风险假设，要求 Codex **独立核查源码后提出反对意见、遗漏边界与隐含前提**，禁止在 Prompt 中诱导 Codex 附和。
+   - **方案审核（Plan / Design Review）**：用户要求 Codex 审核 Antigravity 提出的方案时，使用 `--mode read-only`。在中文简报中客观给出拟定方案、目标边界、关联文件路径与潜在风险假设，要求 Codex **独立核查源码后提出反对意见、遗漏边界与隐含前提**，禁止在 Prompt 中诱导 Codex 附和。
    - **交叉代码审核（Code Cross-Review）**：用户要求交叉审核代码/Diff 时，使用 `--mode read-only` 让 Codex 独立查错、查竞态/边界/回归风险。收到评审意见后，Antigravity 必须对比自身判断向用户汇总**共识与分歧**，由用户拍板。
    - **写代码/改错委托（仅当用户明确指定 Codex 动工）**：仅在用户明确要求让 Codex 修改代码时才可使用 `--mode workspace-write`（串行同目录）或 `--mode worktree`（并行隔离）。
-2. **Classify Task Tier & Check Active Routing Policy**:
-   - Classify the requested Codex task as `--task-tier light | standard | complex` per [references/model_profile.md](references/model_profile.md).
-   - **Fast single-step dispatch for `light` / `standard` tasks** (only AFTER explicit user trigger): Skip `--plan-route` and invoke `delegate_cli.py` directly with `--task-tier light | standard` (omitting hardcoded `--model` / `--reasoning-effort` unless the user explicitly requested overrides). `delegate_cli.py` reads the persisted settings (`silent_low_cost` | `ask` | `silent_best`) and 60s cached quota guardrail automatically.
-   - **Pre-flight check for `complex` tasks**: Run `--plan-route --task-tier complex --mode <mode>` first (fast via 60s disk quota cache) so `ask` mode confirms before drafting a long brief; or pass `--confirm-if-needed` in a single step so `delegate_cli.py` exits cleanly with `{"status": "needs_confirmation", ...}` without starting Codex when confirmation is needed:
-     - **Windows (PowerShell)**:
+2. **判定任务复杂度并遵循当前路由策略**：
+   - 依据 [references/model_profile.md](references/model_profile.md) 将本次任务划为 `--task-tier light | standard | complex`。
+   - **`light` / `standard` 任务快速单步派单**（仅在用户显式触发后）：跳过 `--plan-route`，直接调用 `delegate_cli.py` 并传入 `--task-tier light | standard`（除非用户主动指定，否则不要硬编码 `--model` / `--reasoning-effort`）。`delegate_cli.py` 会自动读取持久化配置（`silent_low_cost` | `ask` | `silent_best`）与 60 秒缓存配额护栏。
+   - **`complex` 任务预检（Pre-flight）**：先执行 `--plan-route --task-tier complex --mode <mode>`（走 60 秒本地配额缓存），确保在 `ask` 模式下先向用户确认再起草长简报；或在单步命令中传入 `--confirm-if-needed`，如需确认则直接输出 `{"status": "needs_confirmation", ...}` 并安全退出：
+     - **Windows (PowerShell)**：
        ```powershell
-       $rt = Get-Content "$env:LOCALAPPDATA\agy-codex-orbit\runtime.json" -Raw | ConvertFrom-Json
-       & $rt.python_bin -u $rt.delegate_cli --plan-route --task-tier complex --mode read-only
+       [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+       $rt = Get-Content "$env:LOCALAPPDATA\agy-codex-orbit\runtime.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+       & $rt.python_bin -X utf8 -u $rt.delegate_cli --plan-route --task-tier complex --mode read-only
        ```
-     - **macOS / Linux (`sh` / `bash` / `zsh`)**:
+     - **macOS / Linux (`sh` / `bash` / `zsh`)**：
        ```bash
-       eval "$(python3 -c 'import json, os, shlex; d=json.load(open(os.path.expanduser("~/.agy-codex-orbit/runtime.json"))); print(f"PY={shlex.quote(d[\"python_bin\"])} CLI={shlex.quote(d[\"delegate_cli\"])}")')"
+       eval "$(python3 -c 'import json, os, shlex; d=json.load(open(os.path.expanduser("~/.agy-codex-orbit/runtime.json"), encoding="utf-8")); print("PY=" + shlex.quote(d["python_bin"]) + " CLI=" + shlex.quote(d["delegate_cli"]))')"
        "$PY" -u "$CLI" --plan-route --task-tier complex --mode read-only
        ```
-   - Follow the returned policy strictly:
-     - **`silent_low_cost`（节能模式 / Eco）**: Dispatch silently with the returned default `model` (default `gpt-6.2-sol`) and effort; never escalate.
-     - **`ask`（均衡模式 / Balanced — 默认）**: If `requires_confirmation` is `false`, dispatch silently with the returned `model` & `reasoning_effort`. If `requires_confirmation` is `true` (`complex` tier), **DO NOT dispatch yet** — present the recommended escalation model vs. default model together with the returned **Codex 5h & 7d remaining quota + reset times** (and any `guardrail_note` warning if 5h quota is below threshold), and let the user decide.
-     - **`silent_best`（极致模式 / Max）**: Dispatch silently with the returned `model` & `reasoning_effort` without asking. Note: if the low-quota guardrail triggers (`guardrail_triggered: true`, 5h remaining below threshold), `--plan-route` and automatic live dispatch safely downgrade `model` to the configured default model while preserving the target `reasoning_effort`.
-3. **Switching Policies, Models & Running Diagnostics via Chat**:
-   - When the user asks to change routing policy, models, or guardrail settings, persist them immediately so future turns and the **Codex Orbit** UI stay synchronized:
+   - 严格执行返回的策略结果：
+     - **`silent_low_cost`（节能模式 / Eco）**：静默使用返回的默认 `model`（默认 `gpt-6.2-sol`）与推理强度；绝不升级模型。
+     - **`ask`（均衡模式 / Balanced — 默认）**：若 `requires_confirmation` 为 `false`，静默按返回的 `model` 与 `reasoning_effort` 派单；若为 `true`（`complex` 任务），**先不要启动 Codex**，向用户用简体中文展示建议升级模型与默认模型对比，以及返回的 **Codex 5h / 7d 剩余配额与重置时间**（如有 `guardrail_note` 低配额提醒一并附上），由用户拍板。
+     - **`silent_best`（极致模式 / Max）**：静默使用返回的 `model` 与 `reasoning_effort` 派单。若触发低配额护栏（`guardrail_triggered: true`，5h 剩余低于阈值），`--plan-route` 与自动派单会自动将 `model` 降级为默认模型同时保留目标 `reasoning_effort`。
+
+3. **通过对话切换策略、模型与运行诊断**：
+   - 当用户要求修改路由策略、默认/升级模型或配额护栏时，立即通过 CLI 参数持久化配置，使后续对话与 **Codex Orbit** 面板保持同步：
      - `--set-routing-mode silent_low_cost | ask | silent_best`
      - `--set-reasoning-effort auto | low | medium | high | xhigh | max | ultra`
-     - `--set-default-model <slug>` / `--set-escalation-model <slug>` (empty string restores default)
+     - `--set-default-model <slug>` / `--set-escalation-model <slug>`（传空字符串恢复默认值）
      - `--set-quota-guardrail on | off` / `--set-quota-threshold <5..50>`
      - `--get-settings` / `--doctor` / `--prune-worktrees`
 
-## 2. Workspace Sharing, Project Binding & `agy:` Naming
+## 2. 工作区共享、项目绑定与 `agy:` 中文标题规范
 
-1. **Serial Same-Workspace Default**:
-   - When only one executor edits files at a time (e.g., Codex implements backend → finishes → Gemini builds frontend on top), run directly in the **exact Antigravity workspace directory** with `--mode workspace-write`.
-   - For read-only code review / audits, ALWAYS use `--mode read-only`.
-   - ONLY use `--mode worktree` when Gemini and Codex will **edit code in parallel at the same time** (or when the user explicitly requests branch/worktree isolation).
-2. **Codex Desktop Project & `agy:` Window Title**:
-   - ALWAYS pass `--title "<concise task name>"`. `delegate_cli.py` automatically prefixes it as `agy: <concise task name>` via Codex's official `thread/name/set` RPC, and binds the session into the matching Codex Desktop project for that workspace (creating the project cleanly if missing, with backup & graceful degradation).
-3. **Auto-Open Right Side Pane, Zero Polling & No Auto-Merge/Push**:
-   - Launch `delegate_cli.py` via `run_command` with `WaitMsBeforeAsync: 1000` and `NotificationTimeoutSeconds: 600`.
-   - **Pop open the right auxiliary pane automatically**: In the same turn as launching `delegate_cli.py` (or right after it backgrounds), invoke `call_mcp_tool` directly without spending a turn on `read_file` for `open_codex_orbit.json`:
-     - Server: `agy-codex-orbit_codex_orbit`, Tool: `open_codex_orbit`
-     - Round 1 Arguments (JSON object): `{"focus_running": true, "workspace_dir": "<CWD>"}`
-     - Follow-up Arguments (JSON object): `{"session_id": "<SESSION_ID>", "focus_running": true}`
-     Antigravity auto-opens or updates the right **Codex Orbit** side pane to display live progress at zero model tokens.
-   - Immediately **stop calling tools and wait** for Antigravity's completion notification. NEVER poll logs or status in a loop.
-   - Never auto-merge or push without explicit user approval.
+1. **默认串行共享工作区 / 审核只读隔离**：
+   - 方案审核与交叉代码审核：一律强制使用 `--mode read-only`。
+   - 明确要求 Codex 串行修改代码（如 Codex 改完后端再由 Antigravity 接手前端）时，在当前 Antigravity 工作区目录执行并传入 `--mode workspace-write`。
+   - 仅当 Antigravity 与 Codex 需要**同时并行改代码**（或用户明确要求分支/worktree 隔离）时，使用 `--mode worktree`。
+2. **Codex Desktop 项目绑定与 `agy:` 中文标题**：
+   - 每次首轮调用必须传入简短的简体中文标题 `--title "<简洁中文任务名>"`（不要用英文标题）。`delegate_cli.py` 会通过 Codex 官方 `thread/name/set` RPC 自动添加 `agy: ` 前缀并绑定对应工作区的 Codex Desktop 项目。
+3. **自动弹出右侧面板、零轮询等待与禁止擅自合并/推送**：
+   - 通过 `run_command` 启动 `delegate_cli.py`，设置 `WaitMsBeforeAsync: 1000` 与 `NotificationTimeoutSeconds: 600`。
+   - **自动打开右侧 Codex Orbit 面板**：在启动 `delegate_cli.py` 的同一轮（或刚转入后台后），直接调用 `call_mcp_tool`（无需额外读取 `open_codex_orbit.json`）：
+     - Server: `agy-codex-orbit_codex_orbit`，Tool: `open_codex_orbit`
+     - 首轮参数（JSON 对象）：`{"focus_running": true, "workspace_dir": "<CWD>"}`
+     - 多轮追问参数（JSON 对象）：`{"session_id": "<SESSION_ID>", "focus_running": true}`
+   - 随后立即**停止调用工具并等待**系统完成通知，严禁循环轮询日志或状态。
+   - 未经用户明确许可，严禁自动 `git merge` 或 `git push`。
 
-## 3. Dispatching Round 1 (5-Part Brief — 默认只读审核模板)
+## 3. 首轮派单（5 段式中文简报模板 — 默认只读审核）
 
-Pass the brief via stdin (PowerShell single-quoted here-string) so multiline Unicode prompts never break Windows quoting:
+在 Windows PowerShell 5.1 中，**务必同时设置 `$OutputEncoding` 与 `[Console]::OutputEncoding` 为无 BOM UTF-8、使用 `-Encoding UTF8` 读取 `runtime.json` 并给 Python 传入 `-X utf8`**，确保中文简报发送与 JSON 回传均按 UTF-8 无损编解码：
 
 ```powershell
-$rt = Get-Content "$env:LOCALAPPDATA\agy-codex-orbit\runtime.json" -Raw | ConvertFrom-Json
+$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$rt = Get-Content "$env:LOCALAPPDATA\agy-codex-orbit\runtime.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $prompt = @'
-Goal: Independently review the proposed plan / current implementation in read-only mode.
+目标：在只读模式下独立审核当前方案 / 代码实现，排查缺陷、隐含假设与回归风险。
 
-Context & Contracts:
-- Proposed plan / summary or target diff: ...
-- Relevant files: ...
-- Explicit constraints and assumptions to verify: ...
+上下文与契约：
+- 拟定方案 / 改动摘要或目标提交：...
+- 涉及文件：...
+- 需重点核查的约束与接口契约：...
 
-Boundaries (Do Not Touch):
-- Strictly read-only review; do not modify any files.
-- Challenge unstated assumptions, edge cases, race conditions, and over-engineering objectively.
+边界（禁止改动）：
+- 严格只读审查，不得修改工作区内的任何文件。
+- 必须客观独立核查源码，禁止附和既定结论，主动质疑边界条件、并发竞态与过度设计。
 
-Evidence:
-- <error logs, failing tests, or current schema>
+证据：
+- <报错日志、失败测试输出或相关实现片段>
 
-Definition of Done & Review Criteria:
-- Cite exact file paths, line ranges, and symbol names observed in the workspace.
-- Group findings by severity (Critical / Major / Minor) and list disagreements or alternative approaches.
+完成标准与输出要求：
+- 全程使用简体中文撰写审查结论与回复。
+- 引用在工作区实际读取到的准确文件路径、行号范围与符号名。
+- 按严重程度（Critical / Major / Minor）分组列出问题，并给出明确分歧点或替代方案。
 '@
 
-$prompt | & $rt.python_bin -u $rt.delegate_cli `
+$prompt | & $rt.python_bin -X utf8 -u $rt.delegate_cli `
   --cwd "<ANTIGRAVITY_WORKSPACE>" `
   --mode read-only `
   --task-tier standard `
-  --title "<简洁审核名>" `
+  --title "<简洁中文审核标题>" `
   --source-model "Gemini"
 ```
 
-- **显式修改代码时**：仅当用户明确要求让 Codex 写代码或修改文件时，才将 `--mode read-only` 改为 `--mode workspace-write`（或 `--mode worktree`）。
-- Explicit `--model <slug>` and `--reasoning-effort <level>` overrides remain supported whenever the user specifies them (or after `ask` mode confirms escalation).
-- For read-only review: change `--mode workspace-write` to `--mode read-only` (e.g. `--task-tier standard` or explicit `--reasoning-effort medium` / `high`).
-- For live external web research (e.g., company/market/documentation research in non-Git or Git workspaces such as `Career`):
-  - Pass `--web-search` (enables Codex's native live `web_search` tool via `codex --search`).
-  - When Gemini needs to read and interpret a detailed report (>1,800 chars) for the user, use `--mode workspace-write` and instruct Codex to write the full cited Markdown report to a workspace path (e.g., `research/<topic>.md`). Non-Git workspaces work automatically (`--skip-git-repo-check`). Once Codex finishes, read that Markdown file directly in Antigravity and synthesize/explain it against the user's local context.
-  - When the user prefers zero local files written, use `--mode read-only --web-search`; the user can inspect the full Markdown in **Codex Orbit** and send/attach excerpts back to chat.
-- For multi-part independent backend work, add: `Use subagents as needed to divide and move independent parts forward in parallel.`
+- **仅当用户明确要求让 Codex 编写或修改代码时**：将 `--mode read-only` 改为 `--mode workspace-write`（或 `--mode worktree`），并保持全部中文简报模板。
+- 当用户主动指定模型/推理强度（或在 `ask` 模式确认升级）时，显式追加 `--model <slug>` 与 `--reasoning-effort <level>`。
+- 若需联网实时检索资料（如外部文档、技术调研），传入 `--web-search`（启用 Codex 原生 `web_search`）：
+  - 默认保持 `--mode read-only --web-search` 不落盘本地文件。
+  - 仅在用户明确允许写入本地报告文件时，才使用 `--mode workspace-write --web-search`，指示 Codex 将带引用的简体中文 Markdown 报告写入指定工作区路径（如 `research/<topic>.md`）；非 Git 目录亦自动兼容。
+- 当明确委托给 Codex 的多模块后端任务适合拆分并行时，在中文简报中追加一句：`如有需要，请启用子代理并行推进互相独立的审查或实现模块。`
 
-## 4. Multi-Turn Follow-Up (`第 N 轮派单`)
+## 4. 多轮追问（第 N 轮派单 — 默认保持只读）
 
-Reuse `session_id` returned in Round 1's compact JSON summary (additive delta instructions only):
+复用首轮 JSON 摘要返回的 `session_id`，使用**简体中文**补充增量指令（默认审阅复核务必显式携带 `--mode read-only`；仅当用户明确要求 Codex 改代码时才改为 `--mode workspace-write` 或 `--mode worktree`）：
 
 ```powershell
-$rt = Get-Content "$env:LOCALAPPDATA\agy-codex-orbit\runtime.json" -Raw | ConvertFrom-Json
+$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$rt = Get-Content "$env:LOCALAPPDATA\agy-codex-orbit\runtime.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $followup = @'
-Follow-up:
-- Address edge case: ...
-- Re-run pytest and report results.
+补充复核指令（请使用简体中文回复）：
+- 请重点核查以下修复与边界问题：...
+- 若涉及代码/测试验证，请给出实际核查依据与剩余风险清单。
 '@
 
-$followup | & $rt.python_bin -u $rt.delegate_cli `
+$followup | & $rt.python_bin -X utf8 -u $rt.delegate_cli `
   --session-id "<SESSION_ID_FROM_ROUND_1>" `
-  --model gpt-6.2-sol `
-  --reasoning-effort high `
+  --mode read-only `
+  --task-tier standard `
   --source-model "Gemini"
 ```
 
-## 5. Handling the Result
+## 5. 结果处理与向用户汇报
 
-- Consume ONLY the compact JSON summary returned by `delegate_cli.py` (`status`, `session_id`, `title`, `model`, `reasoning_effort`, `changed_files`, `duration_ms`, `codex_project`, `final_summary`, `error`). Never dump raw command stdout into the conversation.
-- **汇报留存与交叉结论**：向用户汇报时，明确附上留存的 `session_id`（提示用户亦可直接在右侧 **Codex Orbit** 面板继续追问该会话），并清晰对比 **Antigravity 与 Codex 的共识、分歧与风险项**，由用户拍板后再决定修改或复用 `--session-id` 进行二轮复核。
+- 仅读取 `delegate_cli.py` 返回的精简 JSON 摘要（`status`、`session_id`、`title`、`model`、`reasoning_effort`、`changed_files`、`duration_ms`、`codex_project`、`final_summary`、`error`），禁止把原始命令控制台流直接倾倒到对话中。
+- **汇报留存与交叉结论**：向用户汇报时必须全程使用简体中文，明确附上留存的 `session_id`（提示用户亦可直接在右侧 **Codex Orbit** 面板继续追问该会话），并清晰对比 **Antigravity 与 Codex 的共识、分歧与风险项**，由用户拍板后再决定是否修改或复用 `--session-id` 进行二轮复核。

@@ -250,16 +250,124 @@ def test_sync_global_rules_is_idempotent_and_replaces_legacy_block(tmp_path):
     )
     gemini_md = tmp_path / "GEMINI.md"
     gemini_md.write_text(
-        "# 现有规范\n\n## 4. Codex Orbit 显式触发与交叉审核规范\n- 旧规则\n",
+        "# 现有规范\n\n## 4. Codex Orbit 显式触发与交叉审核规范\n- 旧规则\n\n# 后续一级标题\n- 保留内容\n",
         encoding="utf-8",
     )
 
     assert setup_plugin.sync_global_rules(repo, gemini_md) is True
     first = gemini_md.read_text(encoding="utf-8")
     assert "# 现有规范" in first
+    assert "# 后续一级标题\n- 保留内容" in first
     assert "旧规则" not in first
     assert first.count("<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->") == 1
     assert "- 新规则" in first
 
     assert setup_plugin.sync_global_rules(repo, gemini_md) is True
     assert gemini_md.read_text(encoding="utf-8") == first
+
+
+def test_sync_global_rules_edge_cases(tmp_path):
+    repo = tmp_path / "repo"
+    assert setup_plugin.sync_global_rules(repo, tmp_path / "missing.md") is False
+
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "codex-orbit-explicit-rule.md").write_text(
+        "## Codex Orbit 显式触发与交叉审核规范\n- 规范内容\n",
+        encoding="utf-8",
+    )
+
+    # Missing target file creates a clean file.
+    fresh = tmp_path / "fresh" / "GEMINI.md"
+    assert setup_plugin.sync_global_rules(repo, fresh) is True
+    assert "- 规范内容" in fresh.read_text(encoding="utf-8")
+
+    # Malformed / duplicate markers raise ValueError instead of corrupting text.
+    malformed = tmp_path / "malformed.md"
+    malformed.write_text("<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->\n未闭合\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed or duplicate"):
+        setup_plugin.sync_global_rules(repo, malformed)
+
+    duplicate = tmp_path / "duplicate.md"
+    block = "<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->\na\n<!-- END CODEX_ORBIT_EXPLICIT_RULE -->\n"
+    duplicate.write_text(block + "\n" + block, encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed or duplicate"):
+        setup_plugin.sync_global_rules(repo, duplicate)
+
+    # Non-UTF-8 file fails cleanly without overwriting.
+    bad_utf8 = tmp_path / "bad_utf8.md"
+    raw = b"\xff\xfe\x00\x00"
+    bad_utf8.write_bytes(raw)
+    with pytest.raises(UnicodeDecodeError):
+        setup_plugin.sync_global_rules(repo, bad_utf8)
+    assert bad_utf8.read_bytes() == raw
+
+    # Markers inside fenced or 4-space indented code examples are ignored (neither replaced nor rejected).
+    with_examples = tmp_path / "with_examples.md"
+    with_examples.write_text(
+        "# 文档示例\n\n"
+        "```markdown\n"
+        "<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->\n"
+        "示例1\n"
+        "<!-- END CODEX_ORBIT_EXPLICIT_RULE -->\n"
+        "```\n\n"
+        "    <!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->\n"
+        "    示例2\n"
+        "    <!-- END CODEX_ORBIT_EXPLICIT_RULE -->\n",
+        encoding="utf-8",
+    )
+    assert setup_plugin.sync_global_rules(repo, with_examples) is True
+    synced_examples = with_examples.read_text(encoding="utf-8")
+    assert "示例1" in synced_examples
+    assert "示例2" in synced_examples
+    assert "- 规范内容" in synced_examples
+
+    # Unclosed fenced code block raises ValueError instead of appending rule inside the fence.
+    unclosed = tmp_path / "unclosed.md"
+    unclosed.write_text("# 标题\n```markdown\n未闭合代码\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unclosed fenced code block"):
+        setup_plugin.sync_global_rules(repo, unclosed)
+
+    # Legacy heading stops cleanly before indented ATX heading (<=3 spaces) and Setext headings.
+    legacy_setext = tmp_path / "legacy_setext.md"
+    legacy_setext.write_text(
+        "# 顶部\n\n"
+        "## Codex Orbit 显式触发与交叉审核规范\n"
+        "- 旧内容\n\n"
+        "后续一级标题\n"
+        "=====\n"
+        "- 必须保留\n",
+        encoding="utf-8",
+    )
+    assert setup_plugin.sync_global_rules(repo, legacy_setext) is True
+    setext_result = legacy_setext.read_text(encoding="utf-8")
+    assert "旧内容" not in setext_result
+    assert "后续一级标题\n=====\n- 必须保留" in setext_result
+
+    legacy_indented_h2 = tmp_path / "legacy_indented_h2.md"
+    legacy_indented_h2.write_text(
+        "## Codex Orbit 显式触发与交叉审核规范\n- 旧内容\n\n  ## 缩进二级标题\n- 保留正文\n",
+        encoding="utf-8",
+    )
+    assert setup_plugin.sync_global_rules(repo, legacy_indented_h2) is True
+    indented_result = legacy_indented_h2.read_text(encoding="utf-8")
+    assert "旧内容" not in indented_result
+    assert "  ## 缩进二级标题\n- 保留正文" in indented_result
+
+    # Space + Tab counts as 4-column indented code; multi-line Setext heading keeps all heading lines.
+    space_tab = tmp_path / "space_tab.md"
+    space_tab.write_text(
+        "# 顶部\n\n \t<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->\n \t缩进示例\n \t<!-- END CODEX_ORBIT_EXPLICIT_RULE -->\n",
+        encoding="utf-8",
+    )
+    assert setup_plugin.sync_global_rules(repo, space_tab) is True
+    assert "缩进示例" in space_tab.read_text(encoding="utf-8")
+
+    multiline_setext = tmp_path / "multiline_setext.md"
+    multiline_setext.write_text(
+        "## Codex Orbit 显式触发与交叉审核规范\n- 旧内容\n\n第一行标题\n第二行标题\n=====\n- 保留正文\n",
+        encoding="utf-8",
+    )
+    assert setup_plugin.sync_global_rules(repo, multiline_setext) is True
+    ml_result = multiline_setext.read_text(encoding="utf-8")
+    assert "旧内容" not in ml_result
+    assert "第一行标题\n第二行标题\n=====\n- 保留正文" in ml_result
