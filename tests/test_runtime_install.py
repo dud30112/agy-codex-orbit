@@ -200,7 +200,7 @@ def test_installer_copies_complete_plugin_and_runs_doctor(
             assert (plugin_root / source.relative_to(installer_source)).read_bytes() == source.read_bytes()
 
     config = json.loads((plugin_root / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]["codex_orbit"]
-    assert config["command"] == "${PLUGIN_ROOT}/" + python_relative
+    assert config["command"] == (plugin_root / python_relative).as_posix()
     assert config["args"] == ["-u", "${PLUGIN_ROOT}/server/main.py", "--data-dir=${PLUGIN_DATA}"]
     assert config["env"]["CODEX_ORBIT_APP_HTML"] == "${PLUGIN_ROOT}/dist/index.html"
     assert calls[0][0] == [sys.executable, "-m", "venv", str(plugin_root / ".venv")]
@@ -239,3 +239,27 @@ def test_dev_link_replaces_stale_link_without_touching_source(tmp_path, installe
     assert config["command"] == runtime.as_posix()
     assert config["args"][1] == (repo / "server/main.py").as_posix()
     assert config["env"]["CODEX_ORBIT_APP_HTML"] == (repo / "dist/index.html").as_posix()
+
+
+def test_sync_global_rules_is_idempotent_and_replaces_legacy_block(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "codex-orbit-explicit-rule.md").write_text(
+        "## Codex Orbit 显式触发与交叉审核规范\n- 新规则\n",
+        encoding="utf-8",
+    )
+    gemini_md = tmp_path / "GEMINI.md"
+    gemini_md.write_text(
+        "# 现有规范\n\n## 4. Codex Orbit 显式触发与交叉审核规范\n- 旧规则\n",
+        encoding="utf-8",
+    )
+
+    assert setup_plugin.sync_global_rules(repo, gemini_md) is True
+    first = gemini_md.read_text(encoding="utf-8")
+    assert "# 现有规范" in first
+    assert "旧规则" not in first
+    assert first.count("<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->") == 1
+    assert "- 新规则" in first
+
+    assert setup_plugin.sync_global_rules(repo, gemini_md) is True
+    assert gemini_md.read_text(encoding="utf-8") == first

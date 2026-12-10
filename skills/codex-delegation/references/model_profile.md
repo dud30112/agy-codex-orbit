@@ -14,13 +14,15 @@
 
 ---
 
-## 1. Current Pairing Division of Labor
+## 1. Explicit-Only Triggering & Role Boundaries
+
+> **Override Policy**: Do **NOT** auto-delegate backend, test, or debugging work to Codex. Antigravity handles all work by default unless the user explicitly asks to invoke Codex. When invoked for plan review or cross-review, default to `--mode read-only` and retain `session_id` for persistent multi-turn verification.
 
 | Area | Owner | Rationale |
 | :--- | :--- | :--- |
-| **Frontend & UI** (HTML/CSS/layout, visual polish, component interactivity, theme integration, UX iteration) | **Gemini (Antigravity)** | Faster visual/design iteration directly in Antigravity with immediate user feedback. |
-| **Backend & Systems** (architecture, APIs, business logic, data models, parsers, SQL/persistence, CLI/automation, complex debugging, unit/integration tests, read-only code review) | **GPT-6.2 in Codex** | Strong agentic tool execution, terminal-driven debugging, AST/refactor precision, and self-verified backend delivery. |
-| **Shared Interface Contracts** (JSON schemas, TypeScript types, REST/MCP payloads, file ownership boundaries) | **Agreed upfront by Gemini, enforced in brief** | Prevents integration drift when Gemini builds frontend on top of GPT's backend. |
+| **Normal Development & User Orchestration** (both frontend and backend unless user explicitly delegates) | **Gemini (Antigravity)** | Prevents unsolicited subagent calls and preserves direct user control. |
+| **Independent Plan Review / Cross-Review / Explicit Delegation** (architecture review, spec challenge, read-only diff audit, or explicitly delegated implementation) | **GPT-6.2 in Codex** | Provides an independent second opinion, adversarial bug/assumption hunting, and persistent follow-up sessions in **Codex Orbit**. |
+| **Shared Interface Contracts & Review Criteria** | **Agreed upfront, verified across turns** | Keeps implementation and review anchored to explicit invariants across resumed `session_id` turns. |
 
 ---
 

@@ -1,3 +1,5 @@
+> **Personal Fork (`dud30112/agy-codex-orbit`)**: Customized for explicit-only triggering, read-only plan/code cross-review, automatic global `GEMINI.md` rule sync, and one-command Windows/Unix updates (`scripts\install.cmd` / `scripts\update.cmd`). See [FORK_GUIDE.md](./FORK_GUIDE.md) for two-PC setup and upstream sync instructions.
+
 <div align="center">
   <img src="./assets/logo.svg" alt="Codex Orbit logo" width="64" height="64" />
   <h1>Codex Orbit</h1>

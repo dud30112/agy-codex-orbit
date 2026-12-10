@@ -14,6 +14,13 @@ import tempfile
 from pathlib import Path
 
 
+_RULE_BEGIN = "<!-- BEGIN CODEX_ORBIT_EXPLICIT_RULE -->"
+_RULE_END = "<!-- END CODEX_ORBIT_EXPLICIT_RULE -->"
+_LEGACY_RULE_RE = re.compile(
+    r"\n*## (?:\d+\.\s*)?Codex Orbit 显式触发与交叉审核规范[\s\S]*?(?=\n## |\Z)"
+)
+
+
 def _unlink_managed_link(path: Path) -> None:
     try:
         entry = path.lstat()
@@ -25,11 +32,17 @@ def _unlink_managed_link(path: Path) -> None:
         path.rmdir()
 
 
-def _write_mcp_config(plugin_root: Path, runtime_root: str, python_relative: str) -> None:
+def _write_mcp_config(
+    plugin_root: Path,
+    runtime_root: str,
+    python_relative: str,
+    *,
+    command_path: str | None = None,
+) -> None:
     config = {
         "mcpServers": {
             "codex_orbit": {
-                "command": f"{runtime_root}/{python_relative}",
+                "command": command_path or f"{runtime_root}/{python_relative}",
                 "args": ["-u", f"{runtime_root}/server/main.py", "--data-dir=${PLUGIN_DATA}"],
                 "env": {
                     "PYTHONUTF8": "1",
@@ -48,6 +61,40 @@ def _write_mcp_config(plugin_root: Path, runtime_root: str, python_relative: str
         temp_path.replace(plugin_root / "mcp_config.json")
     finally:
         temp_path.unlink(missing_ok=True)
+
+
+def sync_global_rules(repo_root: Path, gemini_md_path: Path | None = None) -> bool:
+    """Idempotently sync the explicit-only Codex Orbit rule block into global GEMINI.md."""
+    template_path = repo_root / "scripts" / "codex-orbit-explicit-rule.md"
+    if not template_path.is_file():
+        return False
+
+    rule_body = template_path.read_text(encoding="utf-8").strip()
+    managed_block = f"{_RULE_BEGIN}\n{rule_body}\n{_RULE_END}"
+
+    target = gemini_md_path or (Path.home() / ".gemini" / "config" / "GEMINI.md")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+
+    begin_idx = existing.find(_RULE_BEGIN)
+    end_idx = existing.find(_RULE_END, begin_idx) if begin_idx != -1 else -1
+    if begin_idx != -1 and end_idx != -1:
+        end_idx += len(_RULE_END)
+        updated = existing[:begin_idx] + managed_block + existing[end_idx:]
+    elif _LEGACY_RULE_RE.search(existing):
+        updated = _LEGACY_RULE_RE.sub(f"\n\n{managed_block}", existing, count=1)
+    elif existing.strip():
+        updated = existing.rstrip() + f"\n\n{managed_block}\n"
+    else:
+        updated = managed_block + "\n"
+
+    if not updated.endswith("\n"):
+        updated += "\n"
+
+    if updated != existing:
+        target.write_text(updated, encoding="utf-8")
+        print(f"Synced explicit-only rule to {target}.", flush=True)
+    return True
 
 
 def setup_plugin(repo_root: Path, plugin_root: Path, *, dev_link: bool = False) -> int:
@@ -87,7 +134,12 @@ def setup_plugin(repo_root: Path, plugin_root: Path, *, dev_link: bool = False) 
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     installed_python = plugin_root / python_relative
     subprocess.run([str(installed_python), "-m", "pip", "install", "--upgrade", "."], cwd=plugin_root, check=True)
-    _write_mcp_config(plugin_root, "${PLUGIN_ROOT}", python_relative)
+    _write_mcp_config(
+        plugin_root,
+        "${PLUGIN_ROOT}",
+        python_relative,
+        command_path=(plugin_root / python_relative).as_posix(),
+    )
     print(f"Installed Codex Orbit at {plugin_root}.", flush=True)
     environment = {
         **os.environ,
@@ -108,6 +160,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin-name", default="agy-codex-orbit")
     parser.add_argument("--dev-link", action="store_true")
+    parser.add_argument("--no-sync-rules", action="store_true")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.exit(1, "Python 3.11 or newer is required.\n")
@@ -117,7 +170,10 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     plugins_dir = (Path.home() / ".gemini" / "config" / "plugins").resolve()
     try:
-        return setup_plugin(repo_root, plugins_dir / args.plugin_name, dev_link=args.dev_link)
+        exit_code = setup_plugin(repo_root, plugins_dir / args.plugin_name, dev_link=args.dev_link)
+        if not args.dev_link and not args.no_sync_rules:
+            sync_global_rules(repo_root)
+        return exit_code
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Codex Orbit installation failed: {exc}\n")
 
