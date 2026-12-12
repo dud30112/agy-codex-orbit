@@ -545,6 +545,88 @@ class DelegationStore:
 
         return self._save(rec)
 
+    def _find_record(
+        self,
+        session_or_record_id: str,
+        *,
+        verify_liveness: bool = True,
+    ) -> DelegationSessionRecord | None:
+        if session_or_record_id.startswith("run-"):
+            rec = self.get_by_run_id(session_or_record_id, verify_liveness=verify_liveness)
+            if rec is not None:
+                return rec
+        return self.get_by_session_id(session_or_record_id, verify_liveness=verify_liveness)
+
+    def set_archived(self, session_or_record_id: str, archived: bool) -> DelegationSessionRecord | None:
+        rec = self._find_record(session_or_record_id, verify_liveness=True)
+        if rec is None:
+            return None
+        if archived and any(rnd.status == "running" for rnd in rec.rounds):
+            raise ValueError("Cannot archive a session while a task is running.")
+        rec.archived = bool(archived)
+        rec.archived_at = utc_now_iso() if archived else None
+        return self._save(rec)
+
+    @staticmethod
+    def _safe_unlink_within(path_str: str | None, root: Path) -> bool:
+        if not path_str:
+            return False
+        try:
+            if not root.exists():
+                return False
+            root_resolved = root.resolve(strict=True)
+            candidate = Path(path_str)
+            if _is_reparse_or_symlink(candidate):
+                return False
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_relative_to(root_resolved) or resolved == root_resolved or not resolved.is_file():
+                return False
+            resolved.unlink(missing_ok=True)
+            return True
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def delete_record(self, session_or_record_id: str) -> dict[str, object]:
+        rec = self._find_record(session_or_record_id, verify_liveness=True)
+        if rec is None:
+            return {"found": False, "deleted": False, "removed_outputs": 0, "worktree_warning": None}
+        if any(rnd.status == "running" for rnd in rec.rounds):
+            raise ValueError("Cannot delete a session while a task is running.")
+
+        worktree_warning: str | None = None
+        if rec.worktree_path:
+            wt_res = remove_session_worktree(self, rec.session_id or rec.record_id)
+            if not wt_res.get("removed") and wt_res.get("error"):
+                worktree_warning = str(wt_res["error"])
+            elif wt_res.get("error"):
+                worktree_warning = str(wt_res["error"])
+
+        removed_outputs = 0
+        for rnd in rec.rounds:
+            if self._safe_unlink_within(rnd.full_output_path, self.outputs_dir):
+                removed_outputs += 1
+            self._safe_unlink_within(rnd.stderr_log_path, self.logs_dir)
+
+        rec_path = self._record_path(rec.record_id)
+        try:
+            rec_path.unlink(missing_ok=True)
+        except OSError as exc:
+            return {
+                "found": True,
+                "deleted": False,
+                "record_id": rec.record_id,
+                "removed_outputs": removed_outputs,
+                "worktree_warning": worktree_warning,
+                "error": str(exc),
+            }
+        return {
+            "found": True,
+            "deleted": True,
+            "record_id": rec.record_id,
+            "removed_outputs": removed_outputs,
+            "worktree_warning": worktree_warning,
+        }
+
 
 def _remove_git_worktree(path: Path, workspace_dir: str | None) -> str | None:
     remove_args = ["worktree", "remove", "--force", "--", str(path)]

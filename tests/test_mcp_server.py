@@ -289,7 +289,10 @@ def test_bootstrap_matches_existing_tools_and_optionally_loads_overview(tmp_path
         result = await server.call_tool("orbit_bootstrap", {})
         listed = (await server.call_tool("orbit_list_sessions", {})).structured_content
         assert result.structured_content == {
-            **{key: listed[key] for key in ("sessions", "projects", "sessions_dir", "sessions_dir_exists")},
+            **{
+                key: listed[key]
+                for key in ("sessions", "projects", "archived", "archived_count", "sessions_dir", "sessions_dir_exists")
+            },
             "settings": settings,
             "quota": disk,
             "quota_stale": False,
@@ -975,5 +978,179 @@ def test_session_worktree_diff_and_single_removal(tmp_path: Path) -> None:
         assert not wt.exists()
         updated_rec = store.get_by_session_id(sid)
         assert updated_rec is not None and updated_rec.worktree_path is None
+
+    asyncio.run(verify())
+
+
+def _write_minimal_rollout(path: Path, session_id: str, cwd: Path, prompt: str, reply: str | None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {
+            "timestamp": "2026-12-12T10:00:00.000Z",
+            "type": "session_meta",
+            "payload": {"id": session_id, "cwd": str(cwd), "originator": "codex_cli_rs"},
+        },
+        {
+            "timestamp": "2026-12-12T10:00:01.000Z",
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": f"turn-{session_id}"},
+        },
+        {
+            "timestamp": "2026-12-12T10:00:01.100Z",
+            "type": "event_msg",
+            "payload": {"type": "user_message", "message": prompt},
+        },
+    ]
+    if reply is not None:
+        lines.append({
+            "timestamp": "2026-12-12T10:00:02.500Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": f"turn-{session_id}", "last_agent_message": reply},
+        })
+    else:
+        lines.append({
+            "timestamp": "2026-12-12T10:00:02.000Z",
+            "type": "event_msg",
+            "payload": {"type": "turn_aborted", "turn_id": f"turn-{session_id}", "reason": "interrupted"},
+        })
+    path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+
+
+def test_archive_unarchive_delete_desktop_sync_and_invalid_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_home = tmp_path / "codex"
+    sessions_dir = codex_home / "sessions" / "2026" / "12" / "12"
+    archived_dir = codex_home / "archived_sessions"
+    sessions_dir.mkdir(parents=True)
+    archived_dir.mkdir(parents=True)
+    data_dir = tmp_path / "data"
+    dstore = DelegationStore(data_dir)
+
+    good_sid = "11111111-1111-1111-1111-111111111111"
+    desktop_arch_sid = "22222222-2222-2222-2222-222222222222"
+    empty_sid = "33333333-3333-3333-3333-333333333333"
+    running_sid = "44444444-4444-4444-4444-444444444444"
+
+    good_file = sessions_dir / f"rollout-2026-12-12T10-00-00-{good_sid}.jsonl"
+    _write_minimal_rollout(good_file, good_sid, tmp_path, "Normal question", "Normal answer")
+
+    # Simulate a delegated session archived directly in Codex Desktop (file already in archived_sessions/)
+    desktop_arch_file = archived_dir / f"rollout-2026-12-12T10-00-00-{desktop_arch_sid}.jsonl"
+    _write_minimal_rollout(desktop_arch_file, desktop_arch_sid, tmp_path, "Desktop archived", "Done")
+    dstore.start_round(
+        run_id="run-desk", session_id=desktop_arch_sid, workspace_dir=str(tmp_path),
+        prompt="Desktop archived", isolation_mode="read-only",
+    )
+    dstore.update_round("run-desk", status="completed", ended=True)
+
+    # Empty aborted Codex rollout (invalid candidate)
+    empty_file = sessions_dir / f"rollout-2026-12-12T10-01-00-{empty_sid}.jsonl"
+    _write_minimal_rollout(empty_file, empty_sid, tmp_path, "Aborted prompt", None)
+
+    # Orphan failed Orbit run with no Codex thread ID + saved output file (invalid candidate)
+    out_file = dstore.outputs_dir / "run-orphan.md"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text("orphan", encoding="utf-8")
+    dstore.start_round(
+        run_id="run-orphan", session_id=None, workspace_dir=str(tmp_path),
+        prompt="Failed before start", isolation_mode="read-only",
+    )
+    dstore.update_round("run-orphan", status="failed", full_output_path=str(out_file), ended=True)
+
+    # Running delegation (must NEVER be archived/deleted/cleaned)
+    dstore.start_round(
+        run_id="run-live", session_id=running_sid, workspace_dir=str(tmp_path),
+        prompt="Still running", isolation_mode="read-only", pid=os.getpid(),
+    )
+
+    def fake_archive(sid: str, **_kw):
+        src = next((p for p in (codex_home / "sessions").rglob(f"*{sid}*.jsonl")), None)
+        if src is not None:
+            dst = archived_dir / src.name
+            src.replace(dst)
+        return {"ok": True, "via_rpc": True, "error": None}
+
+    def fake_unarchive(sid: str, **_kw):
+        src = next((p for p in archived_dir.rglob(f"*{sid}*.jsonl")), None)
+        if src is not None:
+            dst = sessions_dir / src.name
+            src.replace(dst)
+        return {"ok": True, "via_rpc": True, "error": None}
+
+    def fake_delete(sid: str, **_kw):
+        for root in (codex_home / "sessions", archived_dir):
+            for p in root.rglob(f"*{sid}*.jsonl"):
+                p.unlink(missing_ok=True)
+        return {"ok": True, "via_rpc": True, "error": None}
+
+    def fake_batch(sids: list[str], action: str, **_kw):
+        fn = {"archive": fake_archive, "unarchive": fake_unarchive, "delete": fake_delete}[action]
+        return {sid: fn(sid) for sid in sids}
+
+    monkeypatch.setattr("server.main.archive_codex_thread", fake_archive)
+    monkeypatch.setattr("server.main.unarchive_codex_thread", fake_unarchive)
+    monkeypatch.setattr("server.main.delete_codex_thread", fake_delete)
+    monkeypatch.setattr("server.main.batch_codex_thread_action", fake_batch)
+
+    server = create_server(sessions_dir=codex_home / "sessions", data_dir=data_dir)
+
+    async def verify() -> None:
+        # 1. Desktop-archived delegation does NOT ghost-resurrect in active list, and DOES appear in archived list
+        active_list = (await server.call_tool("orbit_list_sessions", {"archived": False})).structured_content
+        active_ids = {s["session_id"] for s in active_list["sessions"]}
+        assert desktop_arch_sid not in active_ids
+        assert good_sid in active_ids
+        assert empty_sid in active_ids
+        assert "run-orphan" in active_ids
+        assert active_list["archived_count"] == 1
+
+        arch_list = (await server.call_tool("orbit_list_sessions", {"archived": True})).structured_content
+        assert [s["session_id"] for s in arch_list["sessions"]] == [desktop_arch_sid]
+        assert arch_list["sessions"][0]["archived"] is True
+
+        # 2. Follow-up on archived session is rejected
+        fu_res = (await server.call_tool("orbit_send_followup", {
+            "session_id": desktop_arch_sid, "prompt": "try followup",
+        })).structured_content
+        assert fu_res["started"] is False
+        assert "Restore" in fu_res["error"]
+
+        # 3. Running session cannot be archived or deleted
+        arch_live = (await server.call_tool("orbit_archive_session", {"session_id": running_sid, "archived": True})).structured_content
+        assert arch_live["ok"] is False
+        del_live = (await server.call_tool("orbit_delete_session", {"session_id": running_sid})).structured_content
+        assert del_live["ok"] is False
+
+        # 4. Archive then restore good_sid
+        a_res = (await server.call_tool("orbit_archive_session", {"session_id": good_sid, "archived": True})).structured_content
+        assert a_res["ok"] is True and a_res["via_rpc"] is True
+        active_after = (await server.call_tool("orbit_list_sessions", {"archived": False})).structured_content
+        assert good_sid not in {s["session_id"] for s in active_after["sessions"]}
+        assert active_after["archived_count"] == 2
+
+        u_res = (await server.call_tool("orbit_archive_session", {"session_id": good_sid, "archived": False})).structured_content
+        assert u_res["ok"] is True
+        active_restored = (await server.call_tool("orbit_list_sessions", {"archived": False})).structured_content
+        assert good_sid in {s["session_id"] for s in active_restored["sessions"]}
+
+        # 5. Preview invalid sessions finds empty_sid + run-orphan, NEVER good_sid or running_sid
+        preview = (await server.call_tool("orbit_cleanup_invalid_sessions", {"action": "preview"})).structured_content
+        preview_ids = {s["session_id"] for s in preview["sessions"]}
+        assert preview_ids == {empty_sid, "run-orphan"}
+
+        # 6. Delete all invalid sessions removes both rollout & orphan delegation + output file
+        cleaned = (await server.call_tool("orbit_cleanup_invalid_sessions", {"action": "delete"})).structured_content
+        assert set(cleaned["processed"]) == {empty_sid, "run-orphan"}
+        assert cleaned["errors"] == []
+        assert not empty_file.exists()
+        assert not out_file.exists()
+        assert dstore.get_by_run_id("run-orphan") is None
+
+        # 7. Single delete on desktop_arch_sid removes both archived rollout and delegation
+        del_arch = (await server.call_tool("orbit_delete_session", {"session_id": desktop_arch_sid})).structured_content
+        assert del_arch["ok"] is True and del_arch["deleted"] is True
+        assert not desktop_arch_file.exists()
+        assert dstore.get_by_session_id(desktop_arch_sid) is None
 
     asyncio.run(verify())

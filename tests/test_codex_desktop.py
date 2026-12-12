@@ -545,3 +545,73 @@ def test_ensure_project_and_bind_reports_unbound_when_rpc_and_local_bind_fail(
     assert res["project_id"] == "pid-rpc-only"
     assert res["bound"] is False
     assert len(res["warnings"]) >= 4
+
+
+def test_thread_lifecycle_rpc_archive_unarchive_delete_and_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_home = _init_fake_codex_home(tmp_path)
+    calls_log = tmp_path / "rpc_calls.jsonl"
+    stub_py = tmp_path / "lifecycle_stub.py"
+    stub_py.write_text(
+        f"""
+import json, sys
+log_path = {str(calls_log)!r}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method in ("thread/archive", "thread/unarchive", "thread/delete"):
+        tid = (msg.get("params") or {{}}).get("threadId")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"method": method, "threadId": tid}}) + "\\n")
+        if tid == "bad-thread":
+            print(json.dumps({{"id": mid, "error": {{"code": -32000, "message": "thread not found"}}}}), flush=True)
+        else:
+            print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    spawn_count = 0
+    real_popen = codex_desktop.subprocess.Popen
+
+    def counting_popen(cmd, **kwargs):
+        nonlocal spawn_count
+        if len(cmd) >= 2 and cmd[1] == "app-server":
+            spawn_count += 1
+            return real_popen([sys.executable, "-u", str(stub_py)], **kwargs)
+        return real_popen(cmd, **kwargs)
+
+    monkeypatch.setattr(codex_desktop.subprocess, "Popen", counting_popen)
+
+    # Batched call spawns only ONE app-server and isolates per-thread errors
+    batch_res = codex_desktop.batch_codex_thread_action(
+        ["sid-1", "bad-thread", "sid-2"],
+        "archive",
+        codex_bin=sys.executable,
+        codex_home=codex_home,
+    )
+    assert spawn_count == 1
+    assert batch_res["sid-1"]["ok"] is True and batch_res["sid-1"]["via_rpc"] is True
+    assert batch_res["bad-thread"]["ok"] is False and "thread not found" in (batch_res["bad-thread"]["error"] or "")
+    assert batch_res["sid-2"]["ok"] is True
+
+    # Single helpers call unarchive and delete cleanly
+    un_res = codex_desktop.unarchive_codex_thread("sid-1", codex_bin=sys.executable, codex_home=codex_home)
+    assert un_res["ok"] is True
+    del_res = codex_desktop.delete_codex_thread("sid-2", codex_bin=sys.executable, codex_home=codex_home)
+    assert del_res["ok"] is True
+
+    logged = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert logged == [
+        {"method": "thread/archive", "threadId": "sid-1"},
+        {"method": "thread/archive", "threadId": "bad-thread"},
+        {"method": "thread/archive", "threadId": "sid-2"},
+        {"method": "thread/unarchive", "threadId": "sid-1"},
+        {"method": "thread/delete", "threadId": "sid-2"},
+    ]

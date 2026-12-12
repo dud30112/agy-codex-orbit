@@ -236,6 +236,34 @@ export interface Strings {
   toastPathCopied: string;
   toastCopyPathFailed: (path: string) => string;
   closeBtn: string;
+  tabActiveSessions: string;
+  tabArchivedSessions: (count: number) => string;
+  noArchivedSessions: string;
+  archiveSessionBtn: string;
+  unarchiveSessionBtn: string;
+  deleteSessionBtn: string;
+  archivedBanner: string;
+  followupArchivedPlaceholder: string;
+  deleteModalTitle: string;
+  deleteModalDesc: (title: string) => string;
+  deleteModalConfirmBtn: string;
+  deleteModalArchiveInsteadBtn: string;
+  deletingSession: string;
+  cleanupInvalidBtn: string;
+  cleaningInvalid: string;
+  cleanupModalTitle: string;
+  cleanupModalDesc: (count: number) => string;
+  cleanupArchiveAllBtn: (count: number) => string;
+  cleanupDeleteAllBtn: (count: number) => string;
+  cleanupReasonFailed: string;
+  cleanupReasonCancelled: string;
+  cleanupReasonEmpty: string;
+  toastSessionArchived: string;
+  toastSessionRestored: string;
+  toastSessionDeleted: string;
+  toastSessionActionFailed: (e: string) => string;
+  toastNoInvalidSessions: string;
+  toastCleanupDone: (action: "archive" | "delete", processed: number, errors: number) => string;
 }
 
 const ZH_CN: Strings = {
@@ -418,6 +446,35 @@ const ZH_CN: Strings = {
   toastPathCopied: "已复制完整输出路径",
   toastCopyPathFailed: (path) => `复制路径失败，请手动复制：${path}`,
   closeBtn: "关闭",
+  tabActiveSessions: "活跃",
+  tabArchivedSessions: (n) => (n > 0 ? `已归档 (${n})` : "已归档"),
+  noArchivedSessions: "暂无已归档对话",
+  archiveSessionBtn: "归档",
+  unarchiveSessionBtn: "恢复对话",
+  deleteSessionBtn: "删除",
+  archivedBanner: "该对话已归档。如需继续追问，请先点击“恢复对话”。",
+  followupArchivedPlaceholder: "已归档对话只读，请先恢复后再继续追问…",
+  deleteModalTitle: "彻底删除对话",
+  deleteModalDesc: (title) => `将永久删除「${title}」的 Codex 历史记录、Orbit 委托元数据及关联的空闲 worktree，此操作不可撤销。`,
+  deleteModalConfirmBtn: "确认彻底删除",
+  deleteModalArchiveInsteadBtn: "改为归档",
+  deletingSession: "删除中…",
+  cleanupInvalidBtn: "清理无效对话",
+  cleaningInvalid: "清理中…",
+  cleanupModalTitle: "清理无效对话",
+  cleanupModalDesc: (n) => `检测到 ${n} 条无效对话（失败/中止或无有效回复且无文件改动，运行中会话已自动排除）：`,
+  cleanupArchiveAllBtn: (n) => `全部归档 (${n})`,
+  cleanupDeleteAllBtn: (n) => `全部删除 (${n})`,
+  cleanupReasonFailed: "失败且无回复",
+  cleanupReasonCancelled: "已中止且无回复",
+  cleanupReasonEmpty: "空会话",
+  toastSessionArchived: "已归档对话",
+  toastSessionRestored: "已恢复对话",
+  toastSessionDeleted: "已彻底删除对话",
+  toastSessionActionFailed: (e) => `操作失败：${e}`,
+  toastNoInvalidSessions: "未发现需要清理的无效对话",
+  toastCleanupDone: (action, processed, errors) =>
+    `${action === "archive" ? "已归档" : "已删除"} ${processed} 条无效对话${errors > 0 ? `（${errors} 条失败）` : ""}`,
 };
 
 const ZH_TW: Strings = {
@@ -600,6 +657,35 @@ const ZH_TW: Strings = {
   toastPathCopied: "已複製完整輸出路徑",
   toastCopyPathFailed: (path) => `複製路徑失敗，請手動複製：${path}`,
   closeBtn: "關閉",
+  tabActiveSessions: "活躍",
+  tabArchivedSessions: (n) => (n > 0 ? `已歸檔 (${n})` : "已歸檔"),
+  noArchivedSessions: "尚無已歸檔對話",
+  archiveSessionBtn: "歸檔",
+  unarchiveSessionBtn: "恢復對話",
+  deleteSessionBtn: "刪除",
+  archivedBanner: "此對話已歸檔。如需繼續追問，請先點擊「恢復對話」。",
+  followupArchivedPlaceholder: "已歸檔對話唯讀，請先恢復後再繼續追問…",
+  deleteModalTitle: "徹底刪除對話",
+  deleteModalDesc: (title) => `將永久刪除「${title}」的 Codex 歷史紀錄、Orbit 委託中繼資料及關聯的閒置 worktree，此操作無法復原。`,
+  deleteModalConfirmBtn: "確認徹底刪除",
+  deleteModalArchiveInsteadBtn: "改為歸檔",
+  deletingSession: "刪除中…",
+  cleanupInvalidBtn: "清理無效對話",
+  cleaningInvalid: "清理中…",
+  cleanupModalTitle: "清理無效對話",
+  cleanupModalDesc: (n) => `偵測到 ${n} 筆無效對話（失敗/中止或無有效回覆且無檔案改動，執行中會話已自動排除）：`,
+  cleanupArchiveAllBtn: (n) => `全部歸檔 (${n})`,
+  cleanupDeleteAllBtn: (n) => `全部刪除 (${n})`,
+  cleanupReasonFailed: "失敗且無回覆",
+  cleanupReasonCancelled: "已中止且無回覆",
+  cleanupReasonEmpty: "空會話",
+  toastSessionArchived: "已歸檔對話",
+  toastSessionRestored: "已恢復對話",
+  toastSessionDeleted: "已徹底刪除對話",
+  toastSessionActionFailed: (e) => `操作失敗：${e}`,
+  toastNoInvalidSessions: "未發現需要清理的無效對話",
+  toastCleanupDone: (action, processed, errors) =>
+    `${action === "archive" ? "已歸檔" : "已刪除"} ${processed} 筆無效對話${errors > 0 ? `（${errors} 筆失敗）` : ""}`,
 };
 
 const EN: Strings = {
@@ -782,6 +868,35 @@ const EN: Strings = {
   toastPathCopied: "Full output path copied",
   toastCopyPathFailed: (path) => `Could not copy path automatically: ${path}`,
   closeBtn: "Close",
+  tabActiveSessions: "Active",
+  tabArchivedSessions: (n) => (n > 0 ? `Archived (${n})` : "Archived"),
+  noArchivedSessions: "No archived sessions",
+  archiveSessionBtn: "Archive",
+  unarchiveSessionBtn: "Restore",
+  deleteSessionBtn: "Delete",
+  archivedBanner: "This session is archived. Restore it before sending new follow-ups.",
+  followupArchivedPlaceholder: "Archived session is read-only — restore it to continue…",
+  deleteModalTitle: "Delete session permanently",
+  deleteModalDesc: (title) => `Permanently delete "${title}" including its Codex history, Orbit metadata, and any idle worktree. This cannot be undone.`,
+  deleteModalConfirmBtn: "Delete permanently",
+  deleteModalArchiveInsteadBtn: "Archive instead",
+  deletingSession: "Deleting…",
+  cleanupInvalidBtn: "Clean invalid sessions",
+  cleaningInvalid: "Cleaning…",
+  cleanupModalTitle: "Clean invalid sessions",
+  cleanupModalDesc: (n) => `Found ${n} invalid session(s) (failed/aborted or empty with zero replies and zero file changes; running sessions excluded):`,
+  cleanupArchiveAllBtn: (n) => `Archive all (${n})`,
+  cleanupDeleteAllBtn: (n) => `Delete all (${n})`,
+  cleanupReasonFailed: "Failed · no reply",
+  cleanupReasonCancelled: "Aborted · no reply",
+  cleanupReasonEmpty: "Empty session",
+  toastSessionArchived: "Session archived",
+  toastSessionRestored: "Session restored",
+  toastSessionDeleted: "Session permanently deleted",
+  toastSessionActionFailed: (e) => `Action failed: ${e}`,
+  toastNoInvalidSessions: "No invalid sessions found",
+  toastCleanupDone: (action, processed, errors) =>
+    `${action === "archive" ? "Archived" : "Deleted"} ${processed} invalid session(s)${errors > 0 ? ` (${errors} failed)` : ""}`,
 };
 
 const JA: Strings = {
@@ -964,6 +1079,35 @@ const JA: Strings = {
   toastPathCopied: "出力ファイルパスをコピーしました",
   toastCopyPathFailed: (path) => `パスのコピーに失敗しました: ${path}`,
   closeBtn: "閉じる",
+  tabActiveSessions: "アクティブ",
+  tabArchivedSessions: (n) => (n > 0 ? `アーカイブ (${n})` : "アーカイブ"),
+  noArchivedSessions: "アーカイブ済みセッションはありません",
+  archiveSessionBtn: "アーカイブ",
+  unarchiveSessionBtn: "復元",
+  deleteSessionBtn: "削除",
+  archivedBanner: "このセッションはアーカイブ済みです。続けて送信するには先に復元してください。",
+  followupArchivedPlaceholder: "アーカイブ済みセッションは読み取り専用です。復元してから送信してください…",
+  deleteModalTitle: "セッションを完全に削除",
+  deleteModalDesc: (title) => `「${title}」の Codex 履歴、Orbit メタデータ、および関連する未使用 worktree を完全に削除します。この操作は取り消せません。`,
+  deleteModalConfirmBtn: "完全に削除",
+  deleteModalArchiveInsteadBtn: "代わりにアーカイブ",
+  deletingSession: "削除中…",
+  cleanupInvalidBtn: "無効セッションを整理",
+  cleaningInvalid: "整理中…",
+  cleanupModalTitle: "無効セッションの整理",
+  cleanupModalDesc: (n) => `${n} 件の無効セッションが見つかりました（失敗/中断または応答・ファイル変更なし。実行中は除外）：`,
+  cleanupArchiveAllBtn: (n) => `すべてアーカイブ (${n})`,
+  cleanupDeleteAllBtn: (n) => `すべて削除 (${n})`,
+  cleanupReasonFailed: "失敗・応答なし",
+  cleanupReasonCancelled: "中断・応答なし",
+  cleanupReasonEmpty: "空セッション",
+  toastSessionArchived: "セッションをアーカイブしました",
+  toastSessionRestored: "セッションを復元しました",
+  toastSessionDeleted: "セッションを削除しました",
+  toastSessionActionFailed: (e) => `操作に失敗: ${e}`,
+  toastNoInvalidSessions: "整理対象の無効セッションはありません",
+  toastCleanupDone: (action, processed, errors) =>
+    `${processed} 件の無効セッションを${action === "archive" ? "アーカイブ" : "削除"}しました${errors > 0 ? `（${errors} 件失敗）` : ""}`,
 };
 
 export function getStrings(locale: ResolvedLocale): Strings {

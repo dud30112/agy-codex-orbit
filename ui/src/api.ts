@@ -1,8 +1,11 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
 import type {
+  ArchiveSessionResult,
   CancelDelegationResult,
+  CleanupInvalidSessionsResult,
   CreateProjectResult,
   CreateSessionResult,
+  DeleteSessionResult,
   DoctorReport,
   IsolationMode,
   ListSessionsResponse,
@@ -65,10 +68,10 @@ export class OrbitApi {
     return extractPayload<OrbitBootstrapResponse>(res as ToolCallResultLike);
   }
 
-  async listSessions(query = "", limit = 100): Promise<ListSessionsResponse> {
+  async listSessions(query = "", limit = 100, archived = false): Promise<ListSessionsResponse> {
     const res = await this.app.callServerTool({
       name: "orbit_list_sessions",
-      arguments: { query, limit },
+      arguments: { query, limit, archived },
     });
     return extractPayload<ListSessionsResponse>(res as ToolCallResultLike);
   }
@@ -216,6 +219,32 @@ export class OrbitApi {
       arguments: { session_id: sessionId },
     });
     return extractPayload<RemoveWorktreeResult>(res as ToolCallResultLike);
+  }
+
+  async archiveSession(sessionId: string, archived = true): Promise<ArchiveSessionResult> {
+    const res = await this.app.callServerTool({
+      name: "orbit_archive_session",
+      arguments: { session_id: sessionId, archived },
+    });
+    return extractPayload<ArchiveSessionResult>(res as ToolCallResultLike);
+  }
+
+  async deleteSession(sessionId: string): Promise<DeleteSessionResult> {
+    const res = await this.app.callServerTool({
+      name: "orbit_delete_session",
+      arguments: { session_id: sessionId },
+    });
+    return extractPayload<DeleteSessionResult>(res as ToolCallResultLike);
+  }
+
+  async cleanupInvalidSessions(
+    action: "preview" | "archive" | "delete" = "preview",
+  ): Promise<CleanupInvalidSessionsResult> {
+    const res = await this.app.callServerTool({
+      name: "orbit_cleanup_invalid_sessions",
+      arguments: { action },
+    });
+    return extractPayload<CleanupInvalidSessionsResult>(res as ToolCallResultLike);
   }
 
   async sendFollowup(

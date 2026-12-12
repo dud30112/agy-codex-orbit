@@ -142,6 +142,7 @@ def _synthetic_summary_from_delegation(rec: DelegationSessionRecord) -> SessionS
         isolation_mode=rec.isolation_mode,
         worktree_path=rec.worktree_path,
         active_run_id=active_run_id,
+        archived=rec.archived,
     )
 
 
@@ -309,6 +310,7 @@ class SessionStore:
             if session_index_path is not None
             else (self.sessions_dir.parent / "session_index.jsonl")
         )
+        self.archived_sessions_dir = self.sessions_dir.parent / "archived_sessions"
         self.delegation_store = delegation_store
 
         self._cache_lock = threading.RLock()
@@ -435,11 +437,12 @@ class SessionStore:
         self._index_mtime_ns = st.st_mtime_ns
         self._index_size = st.st_size
 
-    def _discover_rollout_files(self) -> list[tuple[os.stat_result, Path]]:
-        if not self.sessions_dir.exists():
+    def _discover_rollout_files(self, *, archived: bool = False) -> list[tuple[os.stat_result, Path]]:
+        root = self.archived_sessions_dir if archived else self.sessions_dir
+        if not root.exists():
             return []
         entries: list[tuple[os.stat_result, Path]] = []
-        for path in self.sessions_dir.rglob("rollout-*.jsonl"):
+        for path in root.rglob("rollout-*.jsonl"):
             try:
                 st = path.stat()
             except OSError:
@@ -447,6 +450,12 @@ class SessionStore:
             entries.append((st, path))
         entries.sort(key=lambda item: item[0].st_mtime_ns, reverse=True)
         return entries
+
+    def _is_in_archived_dir(self, path: Path) -> bool:
+        try:
+            return path.resolve(strict=False).is_relative_to(self.archived_sessions_dir.resolve(strict=False))
+        except (OSError, ValueError):
+            return False
 
     def _ensure_state(self, path: Path, *, summary_stat: os.stat_result | None = None) -> RolloutParseState:
         state = self._states_by_path.get(path)
@@ -524,19 +533,78 @@ class SessionStore:
         *,
         query: str = "",
         limit: int = 80,
+        archived: bool = False,
         now_ts: float | None = None,
     ) -> list[SessionSummary]:
         with self._cache_lock:
-            return self._list_sessions(query=query, limit=limit, now_ts=now_ts)
+            return self._list_sessions(query=query, limit=limit, archived=archived, now_ts=now_ts)
 
-    def _list_sessions(self, *, query: str, limit: int, now_ts: float | None) -> list[SessionSummary]:
+    def count_archived_sessions(self) -> int:
+        with self._cache_lock:
+            return len(self._list_sessions(query="", limit=500, archived=True, now_ts=None))
+
+    def invalidate_session(self, session_id: str) -> None:
+        with self._cache_lock:
+            cached_path = self._path_by_session_id.pop(session_id, None)
+            if cached_path is not None:
+                self._states_by_path.pop(cached_path, None)
+            stale_paths = [
+                path for path, st in self._states_by_path.items()
+                if st.session_id == session_id or session_id in path.name
+            ]
+            for path in stale_paths:
+                self._states_by_path.pop(path, None)
+            entries = self._load_summary_cache()
+            stale_keys = [
+                key for key, entry in entries.items()
+                if entry.session_id == session_id or session_id in key
+            ]
+            for key in stale_keys:
+                entries.pop(key, None)
+                self._summary_cache_dirty = True
+            self._save_summary_cache()
+
+    def has_rollout_file(self, session_id: str) -> bool:
+        with self._cache_lock:
+            path, _ = self._resolve_session_path(session_id)
+            return path is not None
+
+    def _list_sessions(
+        self,
+        *,
+        query: str,
+        limit: int,
+        archived: bool = False,
+        now_ts: float | None = None,
+    ) -> list[SessionSummary]:
         self._refresh_session_index()
-        files = self._discover_rollout_files()
+        files = self._discover_rollout_files(archived=archived)
+        other_files = self._discover_rollout_files(archived=not archived)
         delegations = self._delegations_map()
         cached_summaries = self._load_summary_cache()
         q = query.strip().lower()
         summaries: list[SessionSummary] = []
         seen_session_ids: set[str] = set()
+
+        # Quick lookup of session IDs present in the opposite directory (active vs archived)
+        # so Desktop archive/unarchive stays bidirectionally consistent with Orbit delegations.
+        other_names = [path.name for _, path in other_files]
+        other_cached_ids: set[str] = set()
+        for _, path in other_files:
+            st_obj = self._states_by_path.get(path)
+            if st_obj is not None:
+                other_cached_ids.add(st_obj.session_id)
+            elif cached_summaries:
+                ce = cached_summaries.get(_summary_cache_key(path))
+                if ce is not None:
+                    other_cached_ids.add(ce.session_id)
+
+        def _exists_in_other(sid: str | None) -> bool:
+            if not sid:
+                return False
+            if sid in other_cached_ids:
+                return True
+            return any(sid in name for name in other_names)
 
         scan_cap = max(limit * 3, 300) if q else max(limit * 3, 240)
         for stat, path in files[:scan_cap]:
@@ -546,6 +614,8 @@ class SessionStore:
             if state is None and entry is not None and (entry.mtime_ns, entry.size) == (stat.st_mtime_ns, stat.st_size):
                 self._remember_session_path(path, entry.session_id, entry.is_subagent)
                 if entry.is_subagent or entry.session_id in seen_session_ids:
+                    continue
+                if archived and _exists_in_other(entry.session_id):
                     continue
                 delegation = delegations.get(entry.session_id)
                 # Matching existing turns and synthetic delegation rounds requires the rollout timeline.
@@ -560,7 +630,11 @@ class SessionStore:
                 if state.is_subagent or state.session_id in seen_session_ids:
                     self._remember_rollout_summary(state)
                     continue
+                if archived and _exists_in_other(state.session_id):
+                    continue
                 summary = self._build_rollout_summary(state, delegations.get(state.session_id), now_ts)
+            if summary.archived != archived:
+                summary = summary.model_copy(update={"archived": archived})
             seen_session_ids.add(summary.session_id)
             if self._matches_query(summary, q):
                 summaries.append(summary)
@@ -577,24 +651,77 @@ class SessionStore:
             key = rec.session_id or rec.record_id
             if key in seen_session_ids:
                 continue
+            if not archived:
+                # Hide Orbit-archived delegations and delegations whose rollout moved to archived_sessions/.
+                if rec.archived or _exists_in_other(rec.session_id):
+                    continue
+            else:
+                # Only show archived delegations here, and skip any whose rollout is back in active sessions/.
+                if not rec.archived or _exists_in_other(rec.session_id):
+                    continue
             summary = _synthetic_summary_from_delegation(rec)
+            if summary.archived != archived:
+                summary = summary.model_copy(update={"archived": archived})
             if (summary.updated_at or "") < cutoff or not self._matches_query(summary, q):
                 continue
             if rec.session_id:
                 path = self._path_by_session_id.get(key)
-                if path is None or not path.exists():
-                    path = next((path for _, path in files if key in path.name), None)
+                if path is None or not path.exists() or self._is_in_archived_dir(path) != archived:
+                    path = next((p for _, p in files if key in p.name), None)
                 if path is not None:
                     with suppress(OSError):
                         state = self._ensure_state(path, summary_stat=path.stat())
                         if state.session_id == key and not state.is_subagent:
                             summary = self._build_rollout_summary(state, rec, now_ts)
+                            if summary.archived != archived:
+                                summary = summary.model_copy(update={"archived": archived})
             if self._matches_query(summary, q):
                 summaries.append(summary)
 
         summaries.sort(key=lambda s: s.updated_at or "", reverse=True)
         self._save_summary_cache()
         return summaries[:limit]
+
+    def find_invalid_sessions(self, *, limit: int = 200) -> list[dict[str, object]]:
+        """Find idle active sessions that failed/aborted or ended empty with zero replies and zero file changes."""
+        with self._cache_lock:
+            active = self._list_sessions(query="", limit=limit, archived=False, now_ts=None)
+            candidates: list[dict[str, object]] = []
+            for summary in active:
+                if summary.archived or summary.status == "running" or summary.active_run_id:
+                    continue
+                if summary.changed_file_count > 0 or summary.command_count > 0:
+                    continue
+                detail, _ = self._get_session_detail(summary.session_id, now_ts=None)
+                if detail is None:
+                    continue
+                if detail.summary.status == "running" or detail.summary.active_run_id:
+                    continue
+                if detail.total_changed_files > 0 or detail.total_commands > 0:
+                    continue
+                has_reply = any(
+                    msg.text.strip()
+                    for turn in detail.turns
+                    for msg in turn.assistant_messages
+                )
+                if has_reply:
+                    continue
+                if detail.summary.status == "failed":
+                    reason = "failed_empty"
+                elif detail.summary.status == "aborted":
+                    reason = "cancelled_empty"
+                else:
+                    reason = "empty_session"
+                candidates.append({
+                    "session_id": summary.session_id,
+                    "title": summary.title,
+                    "status": detail.summary.status,
+                    "project_name": summary.project_name,
+                    "updated_at": summary.updated_at,
+                    "is_delegated": summary.is_delegated,
+                    "reason": reason,
+                })
+            return candidates
 
     def get_session_changed_files(self, session_id: str) -> list[str]:
         with self._cache_lock:
@@ -624,24 +751,25 @@ class SessionStore:
                         return entry.changed_file_paths.copy()
             return []
 
-    def _resolve_session_path(self, session_id: str) -> Path | None:
+    def _resolve_session_path(self, session_id: str) -> tuple[Path | None, bool]:
         cached = self._path_by_session_id.get(session_id)
         if cached is not None and cached.exists():
-            return cached
+            return cached, self._is_in_archived_dir(cached)
 
-        for _, path in self._discover_rollout_files():
-            if session_id in path.name:
-                self._ensure_state(path)
-                return path
-
-        for _, path in self._discover_rollout_files():
-            try:
-                state = self._ensure_state(path)
-            except OSError:
-                continue
-            if state.session_id == session_id:
-                return path
-        return None
+        for is_archived in (False, True):
+            files = self._discover_rollout_files(archived=is_archived)
+            for _, path in files:
+                if session_id in path.name:
+                    self._ensure_state(path)
+                    return path, is_archived
+            for _, path in files:
+                try:
+                    state = self._ensure_state(path)
+                except OSError:
+                    continue
+                if state.session_id == session_id:
+                    return path, is_archived
+        return None, False
 
     def get_session_detail(
         self,
@@ -658,7 +786,11 @@ class SessionStore:
         meta_ts = delegation.updated_at if delegation else ""
         resolved_sid = delegation.session_id if (delegation and delegation.session_id) else session_id
 
-        path = None if delegation and delegation.session_id is None else self._resolve_session_path(resolved_sid)
+        path, path_archived = (
+            (None, False)
+            if delegation and delegation.session_id is None
+            else self._resolve_session_path(resolved_sid)
+        )
         if path is None:
             if delegation is not None:
                 return _synthetic_detail_from_delegation(delegation), meta_ts
@@ -671,6 +803,8 @@ class SessionStore:
         )
         merged_turns = _merge_turns_with_delegation(detail.turns, delegation)
         merged_summary = _merge_summary_with_delegation(detail.summary, delegation, len(merged_turns))
+        if merged_summary.archived != path_archived:
+            merged_summary = merged_summary.model_copy(update={"archived": path_archived})
         detail = detail.model_copy(
             update={
                 "summary": merged_summary,
@@ -699,7 +833,11 @@ class SessionStore:
         meta_changed = bool(meta_ts and meta_ts != after_meta_ts)
         resolved_sid = delegation.session_id if (delegation and delegation.session_id) else session_id
 
-        path = None if delegation and delegation.session_id is None else self._resolve_session_path(resolved_sid)
+        path, path_archived = (
+            (None, False)
+            if delegation and delegation.session_id is None
+            else self._resolve_session_path(resolved_sid)
+        )
         if path is None:
             if delegation is None:
                 return None, ""
@@ -783,6 +921,8 @@ class SessionStore:
             turns=rollout_turns,
         )
         summary = _merge_summary_with_delegation(summary, delegation, len(all_turns))
+        if summary.archived != path_archived:
+            summary = summary.model_copy(update={"archived": path_archived})
         return (
             SessionDelta(
                 session_id=state.session_id,

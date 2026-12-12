@@ -1229,3 +1229,103 @@ def ensure_codex_project_and_bind(
     if created and desktop_running:
         result["note"] = "Codex Desktop is currently open; restart Codex Desktop if the new project does not appear immediately."
     return result
+
+
+_THREAD_LIFECYCLE_METHODS: dict[str, str] = {
+    "archive": "thread/archive",
+    "unarchive": "thread/unarchive",
+    "delete": "thread/delete",
+}
+
+
+def batch_codex_thread_action(
+    session_ids: list[str],
+    action: str,
+    *,
+    codex_bin: Path | str | None = None,
+    codex_home: Path | None = None,
+    timeout: float = 20.0,
+) -> dict[str, dict[str, Any]]:
+    """Run thread/archive, thread/unarchive, or thread/delete for one or more threads in one app-server session."""
+    method = _THREAD_LIFECYCLE_METHODS.get(action)
+    if method is None:
+        raise ValueError(f"Unsupported thread action: {action!r}")
+
+    ordered_ids = [sid.strip() for sid in session_ids if isinstance(sid, str) and sid.strip()]
+    if not ordered_ids:
+        return {}
+
+    try:
+        binary = locate_codex_binary(codex_bin)
+    except CodexBinaryNotFoundError as exc:
+        return {
+            sid: {"ok": False, "via_rpc": False, "error": str(exc)}
+            for sid in ordered_ids
+        }
+
+    results: dict[str, dict[str, Any]] = {}
+    session_codex_home = codex_home if codex_home is not None else None
+    try:
+        with _AppServerSession(binary, timeout=timeout, codex_home=session_codex_home) as session:
+            for sid in ordered_ids:
+                if session.broken_reason is not None:
+                    results[sid] = {
+                        "ok": False,
+                        "via_rpc": False,
+                        "error": f"app-server session degraded: {session.broken_reason}",
+                    }
+                    continue
+                try:
+                    session.call(method, {"threadId": sid})
+                    results[sid] = {"ok": True, "via_rpc": True, "error": None}
+                except (OSError, TimeoutError, RuntimeError) as exc:
+                    results[sid] = {"ok": False, "via_rpc": False, "error": str(exc)}
+    except (OSError, TimeoutError, RuntimeError) as exc:
+        for sid in ordered_ids:
+            results.setdefault(sid, {"ok": False, "via_rpc": False, "error": str(exc)})
+    return results
+
+
+def archive_codex_thread(
+    session_id: str,
+    *,
+    codex_bin: Path | str | None = None,
+    codex_home: Path | None = None,
+) -> dict[str, Any]:
+    """Archive a single Codex thread via official `thread/archive` RPC."""
+    sid = session_id.strip()
+    if not sid:
+        return {"ok": False, "via_rpc": False, "error": "session_id is required."}
+    return batch_codex_thread_action(
+        [sid], "archive", codex_bin=codex_bin, codex_home=codex_home,
+    )[sid]
+
+
+def unarchive_codex_thread(
+    session_id: str,
+    *,
+    codex_bin: Path | str | None = None,
+    codex_home: Path | None = None,
+) -> dict[str, Any]:
+    """Restore a single archived Codex thread via official `thread/unarchive` RPC."""
+    sid = session_id.strip()
+    if not sid:
+        return {"ok": False, "via_rpc": False, "error": "session_id is required."}
+    return batch_codex_thread_action(
+        [sid], "unarchive", codex_bin=codex_bin, codex_home=codex_home,
+    )[sid]
+
+
+def delete_codex_thread(
+    session_id: str,
+    *,
+    codex_bin: Path | str | None = None,
+    codex_home: Path | None = None,
+) -> dict[str, Any]:
+    """Permanently delete a single Codex thread via official `thread/delete` RPC."""
+    sid = session_id.strip()
+    if not sid:
+        return {"ok": False, "via_rpc": False, "error": "session_id is required."}
+    return batch_codex_thread_action(
+        [sid], "delete", codex_bin=codex_bin, codex_home=codex_home,
+    )[sid]

@@ -85,6 +85,8 @@ class DelegationSessionRecord(BaseModel):
     isolation_mode: IsolationMode = "workspace-write"
     rounds: list[DelegationRoundRecord] = Field(default_factory=list)
     updated_at: str
+    archived: bool = False
+    archived_at: str | None = None
 
 
 class TurnDetail(BaseModel):
@@ -137,6 +139,7 @@ class SessionSummary(BaseModel):
     isolation_mode: IsolationMode | None = None
     worktree_path: str | None = None
     active_run_id: str | None = None
+    archived: bool = False
 
 
 class SessionDetail(BaseModel):

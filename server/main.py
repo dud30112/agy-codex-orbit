@@ -25,10 +25,14 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from server.codex_desktop import (
+    archive_codex_thread,
+    batch_codex_thread_action,
+    delete_codex_thread,
     query_codex_quota,
     read_cached_codex_quota,
     read_codex_model_catalog,
     read_rollout_fallback_quota_status,
+    unarchive_codex_thread,
 )
 from server.delegation_store import (
     DelegationStore,
@@ -332,21 +336,29 @@ def create_server(
             structured_content=bootstrap,
         )
 
-    def _session_list_payload(query: str, limit: int) -> dict[str, Any]:
+    def _session_list_payload(query: str, limit: int, *, archived: bool = False) -> dict[str, Any]:
         clamped_limit = max(1, min(limit, 200))
-        sessions = store.list_sessions(query=query, limit=clamped_limit)
+        sessions = store.list_sessions(query=query, limit=clamped_limit, archived=archived)
         projects = []
-        with suppress(OSError, ValueError):
-            projects = _read_projects(projects_path)
-        q = query.strip().casefold()
-        if q:
-            projects = [
-                project for project in projects
-                if q in project["project_dir"].casefold() or q in project["project_name"].casefold()
-            ]
+        if not archived:
+            with suppress(OSError, ValueError):
+                projects = _read_projects(projects_path)
+            q = query.strip().casefold()
+            if q:
+                projects = [
+                    project for project in projects
+                    if q in project["project_dir"].casefold() or q in project["project_name"].casefold()
+                ]
+        archived_count = (
+            len(sessions)
+            if (archived and not query.strip())
+            else store.count_archived_sessions()
+        )
         return {
             "sessions": [s.model_dump(mode="json") for s in sessions],
             "projects": projects,
+            "archived": archived,
+            "archived_count": archived_count,
             "sessions_dir": str(store.sessions_dir),
             "sessions_dir_exists": store.sessions_dir.exists() or len(sessions) > 0,
         }
@@ -354,13 +366,13 @@ def create_server(
     @mcp.tool(
         name="orbit_list_sessions",
         title="List Codex sessions",
-        description="App-only tool: list local Codex sessions and active delegations with optional search filter.",
+        description="App-only tool: list local Codex sessions and active delegations with optional search and archived filter.",
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def orbit_list_sessions(query: str = "", limit: int = 80) -> types.CallToolResult:
+    def orbit_list_sessions(query: str = "", limit: int = 80, archived: bool = False) -> types.CallToolResult:
         payload = {
-            **_session_list_payload(query, limit),
+            **_session_list_payload(query, limit, archived=bool(archived)),
             **load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()).to_dict(),
         }
         return types.CallToolResult(
@@ -687,6 +699,8 @@ def create_server(
             detail, _ = store.get_session_detail(session_id)
             if detail is None or detail.summary.session_id != session_id:
                 return launch_error("Session not found.")
+            if detail.summary.archived:
+                return launch_error("Restore this archived session before sending a follow-up.")
 
             existing = delegation_store.get_by_session_id(session_id)
             if detail.summary.status == "running" or (
@@ -930,6 +944,313 @@ def create_server(
         return types.CallToolResult(
             content=[types.TextContent(type="text", text="Worktree removed." if result.get("removed") else str(result.get("error") or "failed"))],
             structured_content=result,
+        )
+
+    def _is_session_running(session_id: str) -> bool:
+        rec = delegation_store._find_record(session_id, verify_liveness=True)
+        if rec is not None and any(rnd.status == "running" for rnd in rec.rounds):
+            return True
+        detail, _ = store.get_session_detail(session_id)
+        if detail is not None and (detail.summary.status == "running" or detail.summary.active_run_id):
+            return True
+        return False
+
+    @mcp.tool(
+        name="orbit_archive_session",
+        title="Archive or restore Codex session",
+        description="App-only tool: archive (or unarchive) a non-running session via Codex app-server RPC and Orbit metadata.",
+        meta=APP_ONLY_META,
+        structured_output=False,
+    )
+    def orbit_archive_session(session_id: str, archived: bool = True) -> types.CallToolResult:
+        sid = session_id.strip()
+        want_archived = bool(archived)
+        if not sid:
+            raise ToolError("session_id is required.")
+        codex_home = store.sessions_dir.parent
+        with followup_lock:
+            if want_archived and _is_session_running(sid):
+                payload = {
+                    "ok": False,
+                    "session_id": sid,
+                    "archived": False,
+                    "via_rpc": False,
+                    "warning": None,
+                    "error": "Cannot archive a session while a task is running.",
+                }
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=payload["error"])],
+                    structured_content=payload,
+                )
+
+            rec = delegation_store._find_record(sid, verify_liveness=True)
+            canonical_sid = rec.session_id if (rec and rec.session_id) else sid
+            is_orphan_run = canonical_sid.startswith("run-")
+            has_rollout = False if is_orphan_run else store.has_rollout_file(canonical_sid)
+            via_rpc = False
+            warning: str | None = None
+
+            if not is_orphan_run and (has_rollout or rec is None):
+                rpc_res = (
+                    archive_codex_thread(canonical_sid, codex_home=codex_home)
+                    if want_archived
+                    else unarchive_codex_thread(canonical_sid, codex_home=codex_home)
+                )
+                via_rpc = bool(rpc_res.get("via_rpc"))
+                if not rpc_res.get("ok"):
+                    if has_rollout or rec is None:
+                        err = str(rpc_res.get("error") or "Codex app-server archive RPC failed.")
+                        payload = {
+                            "ok": False,
+                            "session_id": sid,
+                            "archived": not want_archived,
+                            "via_rpc": False,
+                            "warning": None,
+                            "error": err,
+                        }
+                        return types.CallToolResult(
+                            content=[types.TextContent(type="text", text=err)],
+                            structured_content=payload,
+                        )
+                    warning = str(rpc_res.get("error") or "")
+
+            if rec is not None:
+                try:
+                    delegation_store.set_archived(sid, want_archived)
+                except (OSError, ValueError) as exc:
+                    err = str(exc)
+                    payload = {
+                        "ok": False,
+                        "session_id": sid,
+                        "archived": not want_archived,
+                        "via_rpc": via_rpc,
+                        "warning": warning,
+                        "error": err,
+                    }
+                    return types.CallToolResult(
+                        content=[types.TextContent(type="text", text=err)],
+                        structured_content=payload,
+                    )
+
+            store.invalidate_session(sid)
+            if canonical_sid != sid:
+                store.invalidate_session(canonical_sid)
+
+        payload = {
+            "ok": True,
+            "session_id": sid,
+            "archived": want_archived,
+            "via_rpc": via_rpc,
+            "warning": warning,
+            "error": None,
+        }
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text="Session archived." if want_archived else "Session restored.")],
+            structured_content=payload,
+        )
+
+    @mcp.tool(
+        name="orbit_delete_session",
+        title="Delete Codex session permanently",
+        description="App-only tool: permanently delete a non-running session via Codex thread/delete RPC and clean Orbit metadata.",
+        meta=APP_ONLY_META,
+        structured_output=False,
+    )
+    def orbit_delete_session(session_id: str) -> types.CallToolResult:
+        sid = session_id.strip()
+        if not sid:
+            raise ToolError("session_id is required.")
+        codex_home = store.sessions_dir.parent
+        with followup_lock:
+            if _is_session_running(sid):
+                payload = {
+                    "ok": False,
+                    "session_id": sid,
+                    "deleted": False,
+                    "via_rpc": False,
+                    "warning": None,
+                    "error": "Cannot delete a session while a task is running.",
+                }
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=payload["error"])],
+                    structured_content=payload,
+                )
+
+            rec = delegation_store._find_record(sid, verify_liveness=True)
+            canonical_sid = rec.session_id if (rec and rec.session_id) else sid
+            is_orphan_run = canonical_sid.startswith("run-")
+            has_rollout = False if is_orphan_run else store.has_rollout_file(canonical_sid)
+            via_rpc = False
+            warnings: list[str] = []
+
+            if not is_orphan_run and (has_rollout or rec is None):
+                rpc_res = delete_codex_thread(canonical_sid, codex_home=codex_home)
+                via_rpc = bool(rpc_res.get("via_rpc"))
+                if not rpc_res.get("ok"):
+                    if has_rollout or rec is None:
+                        err = str(rpc_res.get("error") or "Codex app-server delete RPC failed.")
+                        payload = {
+                            "ok": False,
+                            "session_id": sid,
+                            "deleted": False,
+                            "via_rpc": False,
+                            "warning": None,
+                            "error": err,
+                        }
+                        return types.CallToolResult(
+                            content=[types.TextContent(type="text", text=err)],
+                            structured_content=payload,
+                        )
+                    if rpc_res.get("error"):
+                        warnings.append(str(rpc_res["error"]))
+
+            if rec is not None:
+                try:
+                    del_res = delegation_store.delete_record(sid)
+                except ValueError as exc:
+                    err = str(exc)
+                    payload = {
+                        "ok": False,
+                        "session_id": sid,
+                        "deleted": False,
+                        "via_rpc": via_rpc,
+                        "warning": "; ".join(warnings) if warnings else None,
+                        "error": err,
+                    }
+                    return types.CallToolResult(
+                        content=[types.TextContent(type="text", text=err)],
+                        structured_content=payload,
+                    )
+                if del_res.get("worktree_warning"):
+                    warnings.append(str(del_res["worktree_warning"]))
+                if del_res.get("error"):
+                    err = str(del_res["error"])
+                    payload = {
+                        "ok": False,
+                        "session_id": sid,
+                        "deleted": False,
+                        "via_rpc": via_rpc,
+                        "warning": "; ".join(warnings) if warnings else None,
+                        "error": err,
+                    }
+                    return types.CallToolResult(
+                        content=[types.TextContent(type="text", text=err)],
+                        structured_content=payload,
+                    )
+
+            store.invalidate_session(sid)
+            if canonical_sid != sid:
+                store.invalidate_session(canonical_sid)
+
+        payload = {
+            "ok": True,
+            "session_id": sid,
+            "deleted": True,
+            "via_rpc": via_rpc,
+            "warning": "; ".join(warnings) if warnings else None,
+            "error": None,
+        }
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text="Session deleted.")],
+            structured_content=payload,
+        )
+
+    @mcp.tool(
+        name="orbit_cleanup_invalid_sessions",
+        title="Preview or clean invalid Codex sessions",
+        description="App-only tool: preview, archive, or delete idle sessions that failed/aborted or have zero replies and zero file changes.",
+        meta=APP_ONLY_META,
+        structured_output=False,
+    )
+    def orbit_cleanup_invalid_sessions(action: str = "preview") -> types.CallToolResult:
+        mode = action.strip().lower()
+        if mode not in ("preview", "archive", "delete"):
+            raise ToolError("Invalid action. Choose from preview, archive, delete.")
+
+        codex_home = store.sessions_dir.parent
+        with followup_lock:
+            candidates = store.find_invalid_sessions()
+            if mode == "preview":
+                payload = {
+                    "action": "preview",
+                    "count": len(candidates),
+                    "sessions": candidates,
+                    "processed": [],
+                    "skipped": [],
+                    "errors": [],
+                }
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=f"{len(candidates)} invalid sessions")],
+                    structured_content=payload,
+                )
+
+            rpc_targets: dict[str, str] = {}
+            rec_by_sid: dict[str, Any] = {}
+            has_rollout_by_sid: dict[str, bool] = {}
+            eligible: list[dict[str, object]] = []
+            skipped: list[str] = []
+
+            for item in candidates:
+                sid = str(item["session_id"])
+                if _is_session_running(sid):
+                    skipped.append(sid)
+                    continue
+                rec = delegation_store._find_record(sid, verify_liveness=True)
+                canonical_sid = rec.session_id if (rec and rec.session_id) else sid
+                is_orphan = canonical_sid.startswith("run-")
+                has_rollout = False if is_orphan else store.has_rollout_file(canonical_sid)
+                rec_by_sid[sid] = rec
+                has_rollout_by_sid[sid] = has_rollout
+                if not is_orphan and (has_rollout or rec is None):
+                    rpc_targets[sid] = canonical_sid
+                eligible.append(item)
+
+            rpc_results = (
+                batch_codex_thread_action(list(dict.fromkeys(rpc_targets.values())), mode, codex_home=codex_home)
+                if rpc_targets
+                else {}
+            )
+
+            processed: list[str] = []
+            errors: list[str] = []
+            for item in eligible:
+                sid = str(item["session_id"])
+                rec = rec_by_sid.get(sid)
+                canonical_sid = rpc_targets.get(sid, sid)
+                has_rollout = has_rollout_by_sid.get(sid, False)
+                if sid in rpc_targets:
+                    r_res = rpc_results.get(canonical_sid) or {"ok": False, "error": "RPC did not return a result."}
+                    if not r_res.get("ok") and (has_rollout or rec is None):
+                        errors.append(f"{sid}: {r_res.get('error') or 'RPC failed'}")
+                        continue
+                if rec is not None:
+                    try:
+                        if mode == "archive":
+                            delegation_store.set_archived(sid, True)
+                        else:
+                            del_res = delegation_store.delete_record(sid)
+                            if del_res.get("error"):
+                                errors.append(f"{sid}: {del_res['error']}")
+                                continue
+                    except (OSError, ValueError) as exc:
+                        errors.append(f"{sid}: {exc}")
+                        continue
+                store.invalidate_session(sid)
+                if canonical_sid != sid:
+                    store.invalidate_session(canonical_sid)
+                processed.append(sid)
+
+        payload = {
+            "action": mode,
+            "count": len(candidates),
+            "sessions": candidates,
+            "processed": processed,
+            "skipped": skipped,
+            "errors": errors,
+        }
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"{mode}: {len(processed)} processed")],
+            structured_content=payload,
         )
 
     @mcp.tool(

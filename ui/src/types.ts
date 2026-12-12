@@ -92,6 +92,7 @@ export interface SessionSummary {
   isolation_mode?: IsolationMode | null;
   worktree_path?: string | null;
   active_run_id?: string | null;
+  archived?: boolean;
 }
 
 export interface OverviewSessionRow extends SessionSummary {
@@ -132,6 +133,8 @@ export interface ProjectEntry {
 export interface ListSessionsResponse {
   sessions: SessionSummary[];
   projects?: ProjectEntry[];
+  archived?: boolean;
+  archived_count?: number;
   sessions_dir: string;
   sessions_dir_exists: boolean;
   routing_mode?: RoutingMode;
@@ -167,6 +170,8 @@ export interface OrbitSettingsResponse {
 export interface OrbitBootstrapResponse {
   sessions: SessionSummary[];
   projects?: ProjectEntry[];
+  archived?: boolean;
+  archived_count?: number;
   sessions_dir: string;
   sessions_dir_exists: boolean;
   settings: OrbitSettingsResponse;
@@ -212,6 +217,43 @@ export interface RemoveWorktreeResult {
   removed: boolean;
   worktree_path?: string | null;
   error?: string | null;
+}
+
+export interface ArchiveSessionResult {
+  ok: boolean;
+  session_id: string;
+  archived: boolean;
+  via_rpc: boolean;
+  warning?: string | null;
+  error?: string | null;
+}
+
+export interface DeleteSessionResult {
+  ok: boolean;
+  session_id: string;
+  deleted: boolean;
+  via_rpc: boolean;
+  warning?: string | null;
+  error?: string | null;
+}
+
+export interface InvalidSessionEntry {
+  session_id: string;
+  title: string;
+  status: string;
+  project_name: string;
+  updated_at?: string | null;
+  is_delegated: boolean;
+  reason: string;
+}
+
+export interface CleanupInvalidSessionsResult {
+  action: "preview" | "archive" | "delete";
+  count: number;
+  sessions: InvalidSessionEntry[];
+  processed: string[];
+  skipped: string[];
+  errors: string[];
 }
 
 export interface SendFollowupResult {

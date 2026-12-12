@@ -27,6 +27,7 @@ import type {
   DoctorReport,
   FileChangeRecord,
   HeatmapMetric,
+  InvalidSessionEntry,
   IsolationMode,
   ModelCatalogEntry,
   OpenOrbitBootstrap,
@@ -118,6 +119,23 @@ interface UiState {
   newChatWebSearch: boolean;
   newChatSubmitting: boolean;
   newChatError: string | null;
+  showArchived: boolean;
+  archivedCount: number;
+  sessionActionBusyId: string | null;
+  cleaningInvalid: boolean;
+  deleteConfirmModal: {
+    sessionId: string;
+    title: string;
+    archived: boolean;
+    submitting: boolean;
+    error: string | null;
+  } | null;
+  cleanupInvalidModal: {
+    loading: boolean;
+    submitting: boolean;
+    sessions: InvalidSessionEntry[];
+    error: string | null;
+  } | null;
 }
 
 const state: UiState = {
@@ -160,7 +178,7 @@ const state: UiState = {
   reasoningEffort: "auto",
   quotaGuardrailEnabled: true,
   quotaGuardrailThresholdPct: 15,
-  syncCodexDesktopSqlite: false,
+  syncCodexDesktopSqlite: true,
   availableModels: [],
   settingsOpen: false,
   refreshingModels: false,
@@ -188,6 +206,12 @@ const state: UiState = {
   newChatWebSearch: false,
   newChatSubmitting: false,
   newChatError: null,
+  showArchived: false,
+  archivedCount: 0,
+  sessionActionBusyId: null,
+  cleaningInvalid: false,
+  deleteConfirmModal: null,
+  cleanupInvalidModal: null,
 };
 
 const toggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
@@ -205,6 +229,7 @@ let hmScrollInitialized = false;
 let settingsVersion = 0;
 let settingsWritesInFlight = 0;
 let worktreeDiffReqId = 0;
+let sessionsListReqId = 0;
 
 function activeLocale(): ResolvedLocale {
   return resolveLocale(state.uiLocale, state.hostLocale);
@@ -447,15 +472,20 @@ function renderSidebarList(): string {
     return `<div class="empty-state"><strong>${escapeHtml(str.noSessionsDir)}</strong><span>${escapeHtml(state.sessionsDir)}</span></div>`;
   }
   if (state.sessions.length === 0 && state.projects.length === 0) {
-    return `<div class="empty-state"><strong>${escapeHtml(state.query ? str.noMatchingSessions : str.noLocalSessions)}</strong></div>`;
+    const emptyMsg = state.query
+      ? str.noMatchingSessions
+      : state.showArchived
+        ? str.noArchivedSessions
+        : str.noLocalSessions;
+    return `<div class="empty-state"><strong>${escapeHtml(emptyMsg)}</strong></div>`;
   }
 
   const isSearching = state.query.trim().length > 0;
-  const groups = groupByProject(state.sessions, state.projects);
+  const groups = groupByProject(state.sessions, state.showArchived ? [] : state.projects);
 
   return groups
     .map((g) => {
-      const expanded = isSearching || state.expandedGroups.has(g.projectDir);
+      const expanded = isSearching || state.showArchived || state.expandedGroups.has(g.projectDir);
       const itemsHtml = !expanded
         ? ""
         : g.items.length === 0
@@ -473,20 +503,32 @@ function renderSidebarList(): string {
                   ? `<span class="meta-chip effort-chip" title="${escapeHtml(`${str.reasoningEffortAria}: ${effortLabel(s.reasoning_effort, loc)}`)}">${escapeHtml(effortShortLabel(s.reasoning_effort, loc))}</span>`
                   : "";
                 const timeText = formatRelativeTime(s.updated_at, loc);
+                const isRunning = s.status === "running" || Boolean(s.active_run_id);
+                const isBusy = state.sessionActionBusyId === s.session_id;
+                const isArch = Boolean(s.archived || state.showArchived);
+                const rowActions = isRunning
+                  ? ""
+                  : `<div class="session-row-actions">
+                      <button class="session-row-act-btn" type="button" ${isArch ? `data-unarchive-session="${escapeHtml(s.session_id)}"` : `data-archive-session="${escapeHtml(s.session_id)}"`} title="${escapeHtml(isArch ? str.unarchiveSessionBtn : str.archiveSessionBtn)}" aria-label="${escapeHtml(isArch ? str.unarchiveSessionBtn : str.archiveSessionBtn)}"${isBusy ? " disabled" : ""}>${isArch ? "↩" : "⊟"}</button>
+                      <button class="session-row-act-btn danger" type="button" data-delete-session="${escapeHtml(s.session_id)}" data-delete-title="${escapeHtml(s.title)}" data-delete-archived="${isArch ? "1" : "0"}" title="${escapeHtml(str.deleteSessionBtn)}" aria-label="${escapeHtml(str.deleteSessionBtn)}"${isBusy ? " disabled" : ""}>✕</button>
+                    </div>`;
                 return `
-                  <button class="session-item${active}" data-session-id="${escapeHtml(s.session_id)}" type="button">
-                    <div class="session-row-top">
-                      <span class="dot ${s.status}" aria-label="${escapeHtml(statusLabel(s.status, loc))}"></span>
-                      <span class="session-title">${escapeHtml(s.title)}</span>
-                    </div>
-                    <div class="session-meta">
-                      ${delegatedChip}
-                      ${modelChip}
-                      ${effortChip}
-                      <span>${escapeHtml(str.roundsShort(s.round_count))}</span>
-                      <span class="meta-time">${escapeHtml(timeText)}</span>
-                    </div>
-                  </button>`;
+                  <div class="session-item-wrap${active}">
+                    <button class="session-item${active}" data-session-id="${escapeHtml(s.session_id)}" type="button">
+                      <div class="session-row-top">
+                        <span class="dot ${s.status}" aria-label="${escapeHtml(statusLabel(s.status, loc))}"></span>
+                        <span class="session-title">${escapeHtml(s.title)}</span>
+                      </div>
+                      <div class="session-meta">
+                        ${delegatedChip}
+                        ${modelChip}
+                        ${effortChip}
+                        <span>${escapeHtml(str.roundsShort(s.round_count))}</span>
+                        <span class="meta-time">${escapeHtml(timeText)}</span>
+                      </div>
+                    </button>
+                    ${rowActions}
+                  </div>`;
               })
               .join("")}</div>`;
 
@@ -796,6 +838,7 @@ function renderSettingsPopover(): string {
         <div class="settings-actions-row">
           <button class="action-btn" id="btn-run-doctor" type="button"${state.runningDoctor ? " disabled" : ""}>${escapeHtml(state.runningDoctor ? str.runningDoctor : str.runDoctorBtn)}</button>
           <button class="action-btn" id="btn-prune-worktrees" type="button"${state.pruningWorktrees ? " disabled" : ""}>${escapeHtml(state.pruningWorktrees ? str.pruningWorktrees : str.pruneWorktreesBtn)}${worktreeCount > 0 ? ` (${worktreeCount})` : ""}</button>
+          <button class="action-btn" id="btn-cleanup-invalid" type="button"${state.cleaningInvalid ? " disabled" : ""}>${escapeHtml(state.cleaningInvalid ? str.cleaningInvalid : str.cleanupInvalidBtn)}</button>
         </div>
         ${doctorHtml}
       </div>
@@ -1314,13 +1357,16 @@ function renderFollowupComposer(d: SessionDetail): string {
   const loc = activeLocale();
   const str = getStrings(loc);
   const isRunning = d.summary.status === "running" || Boolean(d.summary.active_run_id);
-  const disabled = isRunning || state.sendingFollowup;
+  const isArchived = Boolean(d.summary.archived);
+  const disabled = isRunning || isArchived || state.sendingFollowup;
   const canSend = !disabled && state.followupDraft.trim().length > 0;
-  const placeholder = state.sendingFollowup
-    ? str.followupSendingPlaceholder
-    : isRunning
-      ? str.followupRunningPlaceholder
-      : str.followupPlaceholder;
+  const placeholder = isArchived
+    ? str.followupArchivedPlaceholder
+    : state.sendingFollowup
+      ? str.followupSendingPlaceholder
+      : isRunning
+        ? str.followupRunningPlaceholder
+        : str.followupPlaceholder;
 
   const followupEffortChoices =
     state.followupModel && state.followupModel !== "auto"
@@ -1402,6 +1448,22 @@ function renderSessionDetailPane(): string {
       `<button class="action-btn" id="btn-remove-worktree" type="button" ${canCancel || state.removingWorktree ? "disabled" : ""}>${escapeHtml(state.removingWorktree ? str.removingWorktree : str.removeWorktreeBtn)}</button>`,
     );
   }
+  const isArchived = Boolean(d.summary.archived);
+  const isBusy = state.sessionActionBusyId === d.summary.session_id;
+  if (!canCancel) {
+    if (isArchived) {
+      actionButtons.push(
+        `<button class="action-btn" id="btn-unarchive-session" type="button"${isBusy ? " disabled" : ""}>${escapeHtml(str.unarchiveSessionBtn)}</button>`,
+      );
+    } else {
+      actionButtons.push(
+        `<button class="action-btn" id="btn-archive-session" type="button"${isBusy ? " disabled" : ""}>${escapeHtml(str.archiveSessionBtn)}</button>`,
+      );
+    }
+    actionButtons.push(
+      `<button class="action-btn danger" id="btn-delete-session" type="button"${isBusy ? " disabled" : ""}>${escapeHtml(str.deleteSessionBtn)}</button>`,
+    );
+  }
   if (state.canUpdateContext) {
     actionButtons.push(
       `<button class="action-btn" id="btn-attach-summary" type="button" title="${escapeHtml(str.attachSummaryTip)}">${escapeHtml(str.attachSummary)}</button>`,
@@ -1458,6 +1520,7 @@ function renderSessionDetailPane(): string {
             <span class="metric">${escapeHtml(str.durationLabel)} <strong>${formatDuration(totalDurationMs || d.summary.duration_ms)}</strong></span>
             ${actionButtons.length > 0 ? `<div class="summary-actions">${actionButtons.join("")}</div>` : ""}
           </div>
+          ${isArchived ? `<div class="archived-banner">${escapeHtml(str.archivedBanner)}</div>` : ""}
           ${filesDrawer}
         </div>
         ${turnsHtml}
@@ -1493,11 +1556,90 @@ function updateSidebarChrome(): void {
     newProjBtn.title = str.newProject;
     newProjBtn.setAttribute("aria-label", str.newProject);
   }
+  const tabActive = document.getElementById("tab-sessions-active");
+  if (tabActive) {
+    tabActive.textContent = str.tabActiveSessions;
+    tabActive.classList.toggle("active", !state.showArchived);
+    tabActive.setAttribute("aria-selected", String(!state.showArchived));
+  }
+  const tabArchived = document.getElementById("tab-sessions-archived");
+  if (tabArchived) {
+    tabArchived.textContent = str.tabArchivedSessions(state.archivedCount);
+    tabArchived.classList.toggle("active", state.showArchived);
+    tabArchived.setAttribute("aria-selected", String(state.showArchived));
+  }
 }
 
 function renderOrbitModal(): string {
   const loc = activeLocale();
   const str = getStrings(loc);
+
+  if (state.deleteConfirmModal) {
+    const m = state.deleteConfirmModal;
+    const errHtml = m.error ? `<div class="orbit-modal-error">${escapeHtml(m.error)}</div>` : "";
+    const archiveInsteadBtn = m.archived
+      ? ""
+      : `<button id="btn-delete-archive-instead" class="btn-secondary" type="button"${m.submitting ? " disabled" : ""}>${escapeHtml(str.deleteModalArchiveInsteadBtn)}</button>`;
+    return `
+      <div id="orbit-modal-backdrop" class="orbit-modal-backdrop">
+        <div class="orbit-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(str.deleteModalTitle)}">
+          <div class="orbit-modal-header">
+            <h3>${escapeHtml(str.deleteModalTitle)}</h3>
+            <button id="btn-close-orbit-modal" class="icon-btn" type="button" aria-label="${escapeHtml(str.closeBtn)}">×</button>
+          </div>
+          <div class="orbit-modal-body">
+            <div class="orbit-modal-sub">${escapeHtml(str.deleteModalDesc(m.title))}</div>
+            ${errHtml}
+          </div>
+          <div class="orbit-modal-footer">
+            <button id="btn-cancel-orbit-modal" class="btn-secondary" type="button"${m.submitting ? " disabled" : ""}>${escapeHtml(str.cancelBtn)}</button>
+            ${archiveInsteadBtn}
+            <button id="btn-confirm-delete-session" class="btn-danger" type="button"${m.submitting ? " disabled" : ""}>${escapeHtml(m.submitting ? str.deletingSession : str.deleteModalConfirmBtn)}</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (state.cleanupInvalidModal) {
+    const m = state.cleanupInvalidModal;
+    const reasonText = (reason: string): string => {
+      if (reason === "failed_empty") return str.cleanupReasonFailed;
+      if (reason === "cancelled_empty") return str.cleanupReasonCancelled;
+      return str.cleanupReasonEmpty;
+    };
+    const errHtml = m.error ? `<div class="orbit-modal-error">${escapeHtml(m.error)}</div>` : "";
+    const itemsHtml = m.sessions
+      .map(
+        (s) => `
+          <div class="cleanup-item">
+            <div class="cleanup-item-main">
+              <div class="cleanup-item-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</div>
+              <div class="cleanup-item-sub">${escapeHtml([s.project_name, formatRelativeTime(s.updated_at, loc)].filter(Boolean).join(" · "))}</div>
+            </div>
+            <span class="meta-chip">${escapeHtml(reasonText(s.reason))}</span>
+          </div>`,
+      )
+      .join("");
+    return `
+      <div id="orbit-modal-backdrop" class="orbit-modal-backdrop">
+        <div class="orbit-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(str.cleanupModalTitle)}">
+          <div class="orbit-modal-header">
+            <h3>${escapeHtml(str.cleanupModalTitle)}</h3>
+            <button id="btn-close-orbit-modal" class="icon-btn" type="button" aria-label="${escapeHtml(str.closeBtn)}">×</button>
+          </div>
+          <div class="orbit-modal-body">
+            <div class="orbit-modal-sub">${escapeHtml(str.cleanupModalDesc(m.sessions.length))}</div>
+            <div class="cleanup-list">${itemsHtml}</div>
+            ${errHtml}
+          </div>
+          <div class="orbit-modal-footer">
+            <button id="btn-cancel-orbit-modal" class="btn-secondary" type="button"${m.submitting ? " disabled" : ""}>${escapeHtml(str.cancelBtn)}</button>
+            <button id="btn-cleanup-archive-all" class="btn-primary" type="button"${m.submitting || m.sessions.length === 0 ? " disabled" : ""}>${escapeHtml(m.submitting ? str.cleaningInvalid : str.cleanupArchiveAllBtn(m.sessions.length))}</button>
+            <button id="btn-cleanup-delete-all" class="btn-danger" type="button"${m.submitting || m.sessions.length === 0 ? " disabled" : ""}>${escapeHtml(m.submitting ? str.cleaningInvalid : str.cleanupDeleteAllBtn(m.sessions.length))}</button>
+          </div>
+        </div>
+      </div>`;
+  }
 
   if (state.worktreeDiffModal) {
     const m = state.worktreeDiffModal;
@@ -2132,6 +2274,162 @@ function closeWorktreeDiffModal(): boolean {
   return true;
 }
 
+async function handleArchiveSession(sessionId: string, archived: boolean): Promise<void> {
+  if (!api || !sessionId || state.sessionActionBusyId) return;
+  const str = getStrings(activeLocale());
+  state.sessionActionBusyId = sessionId;
+  listDirty = true;
+  detailDirty = true;
+  render();
+  try {
+    const res = await api.archiveSession(sessionId, archived);
+    if (!res.ok) {
+      showToast(str.toastSessionActionFailed(res.error || "Unknown error"));
+      return;
+    }
+    showToast(archived ? str.toastSessionArchived : str.toastSessionRestored);
+    if (state.selectedSessionId === sessionId) {
+      if ((archived && !state.showArchived) || (!archived && state.showArchived)) {
+        state.selectedSessionId = null;
+        state.detail = null;
+        state.detailMetaTs = "";
+      } else {
+        const fresh = await api.getSessionDetail(sessionId);
+        if (state.selectedSessionId === sessionId) {
+          state.detail = fresh?.detail ?? null;
+          state.detailMetaTs = fresh?.metaTs ?? "";
+        }
+      }
+    }
+    await refreshSessions(false);
+    if (!state.selectedSessionId || state.overview !== null) {
+      await refreshProfileOverview();
+    }
+  } catch (err) {
+    showToast(str.toastSessionActionFailed(err instanceof Error ? err.message : String(err)));
+  } finally {
+    state.sessionActionBusyId = null;
+    listDirty = true;
+    detailDirty = true;
+    updateSidebarChrome();
+    render();
+  }
+}
+
+function openDeleteConfirmModal(sessionId: string, title: string, archived: boolean): void {
+  state.deleteConfirmModal = {
+    sessionId,
+    title: title || sessionId,
+    archived,
+    submitting: false,
+    error: null,
+  };
+  renderModalRoot();
+}
+
+async function handleConfirmDeleteSession(): Promise<void> {
+  const m = state.deleteConfirmModal;
+  if (!api || !m || m.submitting) return;
+  const str = getStrings(activeLocale());
+  m.submitting = true;
+  m.error = null;
+  state.sessionActionBusyId = m.sessionId;
+  renderModalRoot();
+  try {
+    const res = await api.deleteSession(m.sessionId);
+    if (!res.ok || !res.deleted) {
+      m.submitting = false;
+      m.error = res.error || "Delete failed";
+      renderModalRoot();
+      return;
+    }
+    const deletedId = m.sessionId;
+    state.deleteConfirmModal = null;
+    renderModalRoot();
+    if (state.worktreeDiffModal?.sessionId === deletedId && closeWorktreeDiffModal()) {
+      renderModalRoot();
+    }
+    if (state.selectedSessionId === deletedId) {
+      state.selectedSessionId = null;
+      state.detail = null;
+      state.detailMetaTs = "";
+    }
+    showToast(str.toastSessionDeleted);
+    await refreshSessions(false);
+    if (!state.selectedSessionId || state.overview !== null) {
+      await refreshProfileOverview();
+    }
+  } catch (err) {
+    m.submitting = false;
+    m.error = err instanceof Error ? err.message : String(err);
+    renderModalRoot();
+  } finally {
+    state.sessionActionBusyId = null;
+    listDirty = true;
+    detailDirty = true;
+    updateSidebarChrome();
+    render();
+  }
+}
+
+async function handleOpenCleanupInvalid(): Promise<void> {
+  if (!api || state.cleaningInvalid) return;
+  const str = getStrings(activeLocale());
+  state.cleaningInvalid = true;
+  detailDirty = true;
+  render();
+  try {
+    const res = await api.cleanupInvalidSessions("preview");
+    if (res.count === 0 || res.sessions.length === 0) {
+      showToast(str.toastNoInvalidSessions);
+      return;
+    }
+    state.settingsOpen = false;
+    state.cleanupInvalidModal = {
+      loading: false,
+      submitting: false,
+      sessions: res.sessions,
+      error: null,
+    };
+    renderModalRoot();
+  } catch (err) {
+    showToast(str.toastSessionActionFailed(err instanceof Error ? err.message : String(err)));
+  } finally {
+    state.cleaningInvalid = false;
+    detailDirty = true;
+    render();
+  }
+}
+
+async function handleRunCleanupInvalid(action: "archive" | "delete"): Promise<void> {
+  const m = state.cleanupInvalidModal;
+  if (!api || !m || m.submitting) return;
+  const str = getStrings(activeLocale());
+  m.submitting = true;
+  m.error = null;
+  renderModalRoot();
+  try {
+    const res = await api.cleanupInvalidSessions(action);
+    const processedSet = new Set(res.processed);
+    state.cleanupInvalidModal = null;
+    renderModalRoot();
+    if (state.selectedSessionId && processedSet.has(state.selectedSessionId)) {
+      state.selectedSessionId = null;
+      state.detail = null;
+      state.detailMetaTs = "";
+    }
+    showToast(str.toastCleanupDone(action, res.processed.length, res.errors.length));
+    await refreshSessions(false);
+    if (!state.selectedSessionId || state.overview !== null) {
+      await refreshProfileOverview();
+    }
+  } catch (err) {
+    m.submitting = false;
+    m.error = err instanceof Error ? err.message : String(err);
+    renderModalRoot();
+  }
+}
+
 async function handleViewWorktreeDiff(): Promise<void> {
   if (!api || !state.detail) return;
   const str = getStrings(activeLocale());
@@ -2280,6 +2578,10 @@ function mountShell(): void {
           <button id="btn-new-project" class="icon-btn" type="button" title="${escapeHtml(str.newProject)}" aria-label="${escapeHtml(str.newProject)}">+</button>
           <button id="btn-refresh" class="icon-btn" type="button" title="${escapeHtml(str.refreshSessions)}" aria-label="${escapeHtml(str.refreshSessions)}">↻</button>
         </div>
+        <div class="sidebar-filter-tabs" role="tablist">
+          <button id="tab-sessions-active" class="sidebar-tab active" type="button" role="tab" aria-selected="true">${escapeHtml(str.tabActiveSessions)}</button>
+          <button id="tab-sessions-archived" class="sidebar-tab" type="button" role="tab" aria-selected="false">${escapeHtml(str.tabArchivedSessions(state.archivedCount))}</button>
+        </div>
         <div id="session-groups" class="session-groups"></div>
       </aside>
       <main id="main-pane" class="main"></main>
@@ -2303,6 +2605,20 @@ function mountShell(): void {
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     void refreshSessions(true);
     if (!state.selectedSessionId) void refreshProfileOverview();
+  });
+
+  document.getElementById("tab-sessions-active")?.addEventListener("click", () => {
+    if (!state.showArchived) return;
+    state.showArchived = false;
+    updateSidebarChrome();
+    void refreshSessions(false);
+  });
+
+  document.getElementById("tab-sessions-archived")?.addEventListener("click", () => {
+    if (state.showArchived) return;
+    state.showArchived = true;
+    updateSidebarChrome();
+    void refreshSessions(false);
   });
 
   document.getElementById("btn-new-project")?.addEventListener("click", () => {
@@ -2343,6 +2659,33 @@ function mountShell(): void {
       else state.expandedGroups.add(dir);
       listDirty = true;
       render();
+      return;
+    }
+    const archiveRowBtn = target.closest<HTMLElement>("[data-archive-session]");
+    if (archiveRowBtn) {
+      ev.stopPropagation();
+      const sid = archiveRowBtn.dataset.archiveSession;
+      if (sid) void handleArchiveSession(sid, true);
+      return;
+    }
+    const unarchiveRowBtn = target.closest<HTMLElement>("[data-unarchive-session]");
+    if (unarchiveRowBtn) {
+      ev.stopPropagation();
+      const sid = unarchiveRowBtn.dataset.unarchiveSession;
+      if (sid) void handleArchiveSession(sid, false);
+      return;
+    }
+    const deleteRowBtn = target.closest<HTMLElement>("[data-delete-session]");
+    if (deleteRowBtn) {
+      ev.stopPropagation();
+      const sid = deleteRowBtn.dataset.deleteSession;
+      if (sid) {
+        openDeleteConfirmModal(
+          sid,
+          deleteRowBtn.dataset.deleteTitle || sid,
+          deleteRowBtn.dataset.deleteArchived === "1",
+        );
+      }
       return;
     }
     const sessionBtn = target.closest<HTMLElement>("[data-session-id]");
@@ -2403,6 +2746,22 @@ function mountShell(): void {
       void handleRemoveSessionWorktree();
       return;
     }
+    if (target.closest("#btn-archive-session") && state.detail) {
+      void handleArchiveSession(state.detail.summary.session_id, true);
+      return;
+    }
+    if (target.closest("#btn-unarchive-session") && state.detail) {
+      void handleArchiveSession(state.detail.summary.session_id, false);
+      return;
+    }
+    if (target.closest("#btn-delete-session") && state.detail) {
+      openDeleteConfirmModal(
+        state.detail.summary.session_id,
+        state.detail.summary.title,
+        Boolean(state.detail.summary.archived),
+      );
+      return;
+    }
     if (target.closest("#btn-attach-summary")) {
       void handleAttachSummary();
       return;
@@ -2440,6 +2799,10 @@ function mountShell(): void {
     }
     if (target.closest("#btn-prune-worktrees")) {
       void handlePruneWorktrees();
+      return;
+    }
+    if (target.closest("#btn-cleanup-invalid")) {
+      void handleOpenCleanupInvalid();
       return;
     }
     if (target.closest("#btn-send-followup")) {
@@ -2665,9 +3028,20 @@ function mountShell(): void {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (state.newProjectOpen || state.newChatProject || state.worktreeDiffModal) {
+      if (
+        state.newProjectOpen ||
+        state.newChatProject ||
+        state.worktreeDiffModal ||
+        state.deleteConfirmModal ||
+        state.cleanupInvalidModal
+      ) {
+        if (state.deleteConfirmModal?.submitting || state.cleanupInvalidModal?.submitting) {
+          return;
+        }
         state.newProjectOpen = false;
         state.newChatProject = null;
+        state.deleteConfirmModal = null;
+        state.cleanupInvalidModal = null;
         closeWorktreeDiffModal();
         renderModalRoot();
         return;
@@ -2689,10 +3063,34 @@ function mountShell(): void {
       target.closest("#btn-close-orbit-modal") ||
       target.closest("#btn-cancel-orbit-modal")
     ) {
+      if (state.deleteConfirmModal?.submitting || state.cleanupInvalidModal?.submitting) {
+        return;
+      }
       state.newProjectOpen = false;
       state.newChatProject = null;
+      state.deleteConfirmModal = null;
+      state.cleanupInvalidModal = null;
       closeWorktreeDiffModal();
       renderModalRoot();
+      return;
+    }
+    if (target.closest("#btn-confirm-delete-session")) {
+      void handleConfirmDeleteSession();
+      return;
+    }
+    if (target.closest("#btn-delete-archive-instead") && state.deleteConfirmModal) {
+      const sid = state.deleteConfirmModal.sessionId;
+      state.deleteConfirmModal = null;
+      renderModalRoot();
+      void handleArchiveSession(sid, true);
+      return;
+    }
+    if (target.closest("#btn-cleanup-archive-all")) {
+      void handleRunCleanupInvalid("archive");
+      return;
+    }
+    if (target.closest("#btn-cleanup-delete-all")) {
+      void handleRunCleanupInvalid("delete");
       return;
     }
     if (target.closest("#btn-submit-new-project")) {
@@ -2915,6 +3313,7 @@ async function selectSession(sessionId: string): Promise<void> {
 function applySessionsSnapshot(res: {
   sessions: SessionSummary[];
   projects?: ProjectEntry[];
+  archived_count?: number;
   sessions_dir: string;
   sessions_dir_exists: boolean;
 }): { prevRunningIds: Set<string>; newlyRunning: SessionSummary[] } {
@@ -2924,20 +3323,27 @@ function applySessionsSnapshot(res: {
 
   state.sessions = res.sessions;
   state.projects = res.projects ?? [];
+  if (typeof res.archived_count === "number") {
+    state.archivedCount = res.archived_count;
+  }
   state.sessionsDir = res.sessions_dir;
   state.sessionsDirExists = res.sessions_dir_exists;
   state.seenRunningIds = new Set(nextRunning.map((s) => s.session_id));
   state.syncState = "live";
   state.syncError = null;
   listDirty = true;
+  updateSidebarChrome();
   return { prevRunningIds, newlyRunning };
 }
 
 async function refreshSessions(forceDetailPoll: boolean): Promise<void> {
   if (!api) return;
   const startVersion = settingsVersion;
+  const reqId = ++sessionsListReqId;
+  const wantArchived = state.showArchived;
   try {
-    const res = await api.listSessions(state.query, 100);
+    const res = await api.listSessions(state.query, 100, wantArchived);
+    if (reqId !== sessionsListReqId || wantArchived !== state.showArchived) return;
     const { prevRunningIds, newlyRunning } = applySessionsSnapshot(res);
     if (settingsWritesInFlight === 0 && settingsVersion === startVersion) {
       applySettingsSnapshot(res);
