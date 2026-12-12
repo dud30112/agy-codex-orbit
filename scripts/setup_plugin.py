@@ -219,7 +219,50 @@ def sync_global_rules(repo_root: Path, gemini_md_path: Path | None = None) -> bo
     return True
 
 
-def setup_plugin(repo_root: Path, plugin_root: Path, *, dev_link: bool = False) -> int:
+def _is_usable_venv(installed_python: Path) -> bool:
+    if not installed_python.is_file():
+        return False
+    if not (installed_python.parent.parent / "pyvenv.cfg").is_file():
+        return False
+    probe = (
+        f"import sys, pip; "
+        f"assert sys.prefix != sys.base_prefix; "
+        f"assert sys.version_info[:2] == ({sys.version_info[0]}, {sys.version_info[1]})"
+    )
+    try:
+        proc = subprocess.run(
+            [str(installed_python), "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _cleanup_plugin_build_artifacts(plugin_root: Path) -> None:
+    for artifact in (plugin_root / "build", *plugin_root.glob("*.egg-info")):
+        if artifact.is_symlink():
+            continue
+        if os.name == "nt":
+            try:
+                if artifact.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                    continue
+            except (OSError, AttributeError):
+                pass
+        if artifact.is_dir():
+            shutil.rmtree(artifact, ignore_errors=True)
+
+
+def setup_plugin(
+    repo_root: Path,
+    plugin_root: Path,
+    *,
+    dev_link: bool = False,
+    portable_command: bool = False,
+) -> int:
     if plugin_root == repo_root:
         raise ValueError("Run the installer from a checkout separate from the installed plugin.")
     python_relative = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
@@ -253,14 +296,31 @@ def setup_plugin(repo_root: Path, plugin_root: Path, *, dev_link: bool = False) 
 
     venv = plugin_root / ".venv"
     _unlink_managed_link(venv)
-    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     installed_python = plugin_root / python_relative
-    subprocess.run([str(installed_python), "-m", "pip", "install", "--upgrade", "."], cwd=plugin_root, check=True)
+    if not _is_usable_venv(installed_python):
+        venv_cmd = [sys.executable, "-m", "venv"]
+        if venv.exists():
+            venv_cmd.append("--clear")
+        venv_cmd.append(str(venv))
+        try:
+            subprocess.run(venv_cmd, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Failed to prepare virtual environment at {venv}. "
+                "If Antigravity is currently running the Codex Orbit MCP server, close it and retry."
+            ) from exc
+    try:
+        subprocess.run([str(installed_python), "-m", "pip", "install", "--upgrade", "."], cwd=plugin_root, check=True)
+    finally:
+        _cleanup_plugin_build_artifacts(plugin_root)
+    # By default keep an absolute Python command path so `agy plugin validate` passes on Windows
+    # (where `${PLUGIN_ROOT}` is expanded in args/env but may warn in `command`); `--portable-command`
+    # opts into `${PLUGIN_ROOT}/.venv/...` for relocatable manifests.
     _write_mcp_config(
         plugin_root,
         "${PLUGIN_ROOT}",
         python_relative,
-        command_path=(plugin_root / python_relative).as_posix(),
+        command_path=None if portable_command else (plugin_root / python_relative).as_posix(),
     )
     print(f"Installed Codex Orbit at {plugin_root}.", flush=True)
     environment = {
@@ -282,6 +342,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin-name", default="agy-codex-orbit")
     parser.add_argument("--dev-link", action="store_true")
+    parser.add_argument("--portable-command", action="store_true")
     parser.add_argument("--no-sync-rules", action="store_true")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
@@ -292,11 +353,16 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     plugins_dir = (Path.home() / ".gemini" / "config" / "plugins").resolve()
     try:
-        exit_code = setup_plugin(repo_root, plugins_dir / args.plugin_name, dev_link=args.dev_link)
+        exit_code = setup_plugin(
+            repo_root,
+            plugins_dir / args.plugin_name,
+            dev_link=args.dev_link,
+            portable_command=args.portable_command,
+        )
         if not args.dev_link and not args.no_sync_rules:
             sync_global_rules(repo_root)
         return exit_code
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Codex Orbit installation failed: {exc}\n")
 
 

@@ -827,7 +827,9 @@ body {
 .turn-header-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   font-size: 12px;
   color: var(--fg-3);
   font-variant-numeric: tabular-nums;
@@ -842,6 +844,8 @@ body {
   color: var(--fg-2);
   font-family: var(--font-ui);
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -2241,12 +2245,14 @@ details[open] > summary .chevron {
   min-width: 0;
 }
 
+.followup-model-select,
 .followup-effort-select {
   height: 24px;
   font-size: 11.5px;
-  max-width: 170px;
+  max-width: 165px;
 }
 
+.followup-model-select:disabled,
 .followup-effort-select:disabled {
   opacity: 0.6;
   cursor: default;
@@ -2260,6 +2266,8 @@ details[open] > summary .chevron {
 .followup-send-btn {
   width: 26px;
   height: 26px;
+  flex-shrink: 0;
+  align-self: flex-end;
   border: none;
   border-radius: 999px;
   background: var(--ring);
@@ -2290,8 +2298,9 @@ details[open] > summary .chevron {
     padding: 8px 12px 10px;
   }
 
+  .followup-model-select,
   .followup-effort-select {
-    max-width: 145px;
+    max-width: 130px;
   }
 }
 
@@ -2308,6 +2317,7 @@ details[open] > summary .chevron {
 
 .orbit-modal {
   width: min(440px, 100%);
+  max-height: 88vh;
   background: var(--bg-1);
   border: 1px solid var(--bd-2);
   border-radius: 12px;
@@ -2353,6 +2363,8 @@ details[open] > summary .chevron {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .orbit-field {
@@ -2361,12 +2373,20 @@ details[open] > summary .chevron {
   gap: 6px;
   font-size: 12px;
   color: var(--fg-2);
+  min-width: 0;
 }
 
 .orbit-field-inline {
   flex-direction: row;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.orbit-modal .ctrl-select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .orbit-input,
@@ -2453,4 +2473,88 @@ details[open] > summary .chevron {
   border: 1px solid var(--bd-2);
   background: var(--bg-2);
   color: var(--fg-2);
+}
+
+.settings-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.newer-model-banner {
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--bg-info);
+  color: var(--fg-info);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.orbit-toast-root {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  z-index: 80;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, -6px);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.orbit-toast-root.visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.orbit-toast-pill {
+  max-width: min(420px, 86vw);
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--fg-1);
+  color: var(--bg-1);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  word-break: break-word;
+}
+
+.worktree-diff-modal {
+  width: min(760px, 92vw);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.worktree-diff-modal .orbit-modal-body {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.worktree-diff-modal .orbit-modal-body > * {
+  flex-shrink: 0;
+}
+
+.worktree-diff-status,
+.worktree-diff-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--bd-2);
+  background: var(--bg-2);
+  color: var(--fg-1);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.worktree-diff-status {
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.worktree-diff-pre {
+  max-height: 52vh;
+  overflow-y: auto;
 }

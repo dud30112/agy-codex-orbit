@@ -47,9 +47,10 @@ description: >-
 3. **通过对话切换策略、模型与运行诊断**：
    - 当用户要求修改路由策略、默认/升级模型或配额护栏时，立即通过 CLI 参数持久化配置，使后续对话与 **Codex Orbit** 面板保持同步：
      - `--set-routing-mode silent_low_cost | ask | silent_best`
-     - `--set-reasoning-effort auto | low | medium | high | xhigh | max | ultra`
-     - `--set-default-model <slug>` / `--set-escalation-model <slug>`（传空字符串恢复默认值）
+     - `--set-reasoning-effort auto | low | medium | high | xhigh | max | ultra | persistent`（亦自动兼容 `models_cache.json` 中的新档位）
+     - `--set-default-model <slug|inherit>` / `--set-escalation-model <slug|inherit>`（传空字符串恢复默认值，传 `inherit` 直接继承 `~/.codex/config.toml`）
      - `--set-quota-guardrail on | off` / `--set-quota-threshold <5..50>`
+     - `--set-desktop-sqlite-sync on | off`（默认 `off` 仅走官方 RPC；需要强制写入 Codex Desktop 本地 SQLite 时开启）
      - `--get-settings` / `--doctor` / `--prune-worktrees`
 
 ## 2. 工作区共享、项目绑定与 `agy:` 中文标题规范
@@ -134,5 +135,5 @@ $followup | & $rt.python_bin -X utf8 -u $rt.delegate_cli `
 
 ## 5. 结果处理与向用户汇报
 
-- 仅读取 `delegate_cli.py` 返回的精简 JSON 摘要（`status`、`session_id`、`title`、`model`、`reasoning_effort`、`changed_files`、`duration_ms`、`codex_project`、`final_summary`、`error`），禁止把原始命令控制台流直接倾倒到对话中。
+- 仅读取 `delegate_cli.py` 返回的精简 JSON 摘要（`status`、`session_id`、`title`、`model`、`reasoning_effort`、`changed_files`、`duration_ms`、`codex_project`、`final_summary`、`summary_truncated`、`full_output_path`、`error`），禁止把原始命令控制台流直接倾倒到对话中；当 `summary_truncated` 为 `true` 时，可按需直接读取 `full_output_path` 获取完整中文评审报告。
 - **汇报留存与交叉结论**：向用户汇报时必须全程使用简体中文，明确附上留存的 `session_id`（提示用户亦可直接在右侧 **Codex Orbit** 面板继续追问该会话），并清晰对比 **Antigravity 与 Codex 的共识、分歧与风险项**，由用户拍板后再决定是否修改或复用 `--session-id` 进行二轮复核。

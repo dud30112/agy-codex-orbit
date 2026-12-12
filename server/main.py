@@ -33,7 +33,9 @@ from server.codex_desktop import (
 from server.delegation_store import (
     DelegationStore,
     _atomic_write_json,
+    get_session_worktree_diff,
     prune_idle_worktrees,
+    remove_session_worktree,
     resolve_data_dir,
     runtime_pointer_path,
     utc_now_iso,
@@ -44,6 +46,7 @@ from server.overview_builder import build_profile_overview
 from server.process_control import cancel_delegation
 from server.routing_policy import (
     DEFAULT_REASONING_EFFORT,
+    MODEL_INHERIT,
     ROUTING_MODE_LABELS,
     VALID_REASONING_EFFORT_SETTINGS,
     OrbitSettings,
@@ -53,11 +56,12 @@ from server.routing_policy import (
     save_settings,
     save_ui_locale,
 )
-from server.session_store import SessionStore
+from server.session_store import SessionStore, default_codex_home
 
 APP_URI = "ui://codex-orbit/app.html"
 APP_MIME = "text/html;profile=mcp-app"
 QUOTA_MAX_AGE_SECONDS = 60.0
+MAX_STORED_STDERR_LOGS = 100
 
 PANE_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_URI},
@@ -109,10 +113,41 @@ def _write_runtime_pointer(data_dir: Path | None) -> None:
         pass
 
 
-def _reap_delegation(process: subprocess.Popen, prompt_path: Path) -> None:
-    process.wait()
+def _safe_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _prune_old_logs(logs_dir: Path, *, max_keep: int = MAX_STORED_STDERR_LOGS) -> None:
+    try:
+        files = [p for p in logs_dir.iterdir() if p.is_file() and p.name.endswith(".stderr.log")]
+    except OSError:
+        return
+    if len(files) <= max_keep:
+        return
+    files.sort(key=_safe_mtime_ns, reverse=True)
+    for stale in files[max_keep:]:
+        with suppress(OSError):
+            stale.unlink(missing_ok=True)
+
+
+def _reap_delegation(
+    process: subprocess.Popen,
+    prompt_path: Path,
+    stderr_log_path: Path | None = None,
+    logs_dir: Path | None = None,
+) -> None:
+    rc = process.wait()
     with suppress(OSError):
         prompt_path.unlink(missing_ok=True)
+    if stderr_log_path is not None:
+        with suppress(OSError):
+            if rc == 0 or (stderr_log_path.is_file() and stderr_log_path.stat().st_size == 0):
+                stderr_log_path.unlink(missing_ok=True)
+    if logs_dir is not None:
+        _prune_old_logs(logs_dir)
 
 
 def _read_projects(path: Path) -> list[dict[str, str]]:
@@ -324,7 +359,10 @@ def create_server(
         structured_output=False,
     )
     def orbit_list_sessions(query: str = "", limit: int = 80) -> types.CallToolResult:
-        payload = {**_session_list_payload(query, limit), **load_settings(resolved_data_dir).to_dict()}
+        payload = {
+            **_session_list_payload(query, limit),
+            **load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()).to_dict(),
+        }
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=f"{len(payload['sessions'])} sessions")],
             structured_content=payload,
@@ -418,6 +456,19 @@ def create_server(
             structured_content=payload,
         )
 
+    def _catalog_efforts(catalog: list[dict[str, Any]] | None = None) -> list[str]:
+        items = catalog if catalog is not None else read_codex_model_catalog(store.sessions_dir.parent)
+        efforts: list[str] = []
+        seen: set[str] = set()
+        for entry in items:
+            for eff in entry.get("efforts") or ():
+                if isinstance(eff, str):
+                    low = eff.strip().lower()
+                    if low and low not in seen:
+                        seen.add(low)
+                        efforts.append(low)
+        return efforts
+
     def launch_delegation(
         *,
         workspace_dir: Path,
@@ -426,26 +477,55 @@ def create_server(
         title: str,
         web_search: bool,
         session_id: str | None = None,
+        model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> types.CallToolResult:
         """Reserve a round before starting its detached CLI wrapper."""
+        catalog = read_codex_model_catalog(store.sessions_dir.parent)
+        extra_efforts = _catalog_efforts(catalog)
         normalized = (
-            DEFAULT_REASONING_EFFORT if reasoning_effort is None else _normalize_reasoning_effort(reasoning_effort)
+            DEFAULT_REASONING_EFFORT
+            if reasoning_effort is None
+            else _normalize_reasoning_effort(reasoning_effort, extra_efforts=extra_efforts)
         )
         if normalized is None:
+            allowed = sorted({*VALID_REASONING_EFFORT_SETTINGS, *extra_efforts})
             return launch_error(
                 f"Invalid reasoning_effort {reasoning_effort!r}. "
-                f"Choose from {', '.join(VALID_REASONING_EFFORT_SETTINGS)}."
+                f"Choose from {', '.join(allowed)}."
             )
         explicit_effort = normalized if normalized != DEFAULT_REASONING_EFFORT else None
+        saved_settings = load_settings(resolved_data_dir, extra_efforts=extra_efforts)
         initial_effort = explicit_effort
         if initial_effort is None:
-            saved_effort = load_settings(resolved_data_dir).reasoning_effort
+            saved_effort = saved_settings.reasoning_effort
             if saved_effort != DEFAULT_REASONING_EFFORT:
                 initial_effort = saved_effort
 
+        explicit_model: str | None = None
+        if isinstance(model, str):
+            cleaned_model = model.strip()
+            if cleaned_model and cleaned_model.lower() != "auto":
+                explicit_model = MODEL_INHERIT if cleaned_model.lower() == MODEL_INHERIT else cleaned_model
+
+        if explicit_model and explicit_model != MODEL_INHERIT and explicit_effort is not None:
+            model_entry = next((m for m in catalog if m.get("slug") == explicit_model), None)
+            if model_entry is not None:
+                supported = [
+                    str(e).strip().lower()
+                    for e in (model_entry.get("efforts") or ())
+                    if isinstance(e, str) and e.strip()
+                ]
+                if supported and explicit_effort not in supported:
+                    return launch_error(
+                        f"Model '{explicit_model}' does not support reasoning_effort '{explicit_effort}'. "
+                        f"Supported: {', '.join(supported)}."
+                    )
+
         run_id = f"run-{uuid.uuid4().hex[:10]}"
         prompt_path = None
+        stderr_log_path: Path | None = None
+        stderr_fh = None
         round_created = False
         try:
             with tempfile.NamedTemporaryFile(
@@ -453,6 +533,9 @@ def create_server(
             ) as prompt_file:
                 prompt_path = Path(prompt_file.name)
                 prompt_file.write(prompt)
+
+            delegation_store.logs_dir.mkdir(parents=True, exist_ok=True)
+            stderr_log_path = delegation_store.logs_dir / f"{run_id}.stderr.log"
 
             delegation_store.start_round(
                 run_id=run_id,
@@ -462,7 +545,9 @@ def create_server(
                 isolation_mode=isolation_mode,
                 source_model="Orbit",
                 title=title,
+                model=explicit_model,
                 reasoning_effort=initial_effort,
+                stderr_log_path=str(stderr_log_path),
             )
             round_created = True
             command = [
@@ -479,32 +564,57 @@ def create_server(
                 command.extend(["--title", title])
             if web_search:
                 command.append("--web-search")
+            if explicit_model is not None:
+                if explicit_model.startswith("-"):
+                    command.append(f"--model={explicit_model}")
+                else:
+                    command.extend(["--model", explicit_model])
             if explicit_effort is not None:
                 command.extend(["--reasoning-effort", explicit_effort])
 
             creationflags = 0
             if sys.platform == "win32":
                 creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-                start_new_session=sys.platform != "win32",
-            )
-        except (OSError, ValueError) as exc:
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "creationflags": creationflags,
+                "start_new_session": sys.platform != "win32",
+            }
+            codex_home_dir = store.sessions_dir.parent
+            if codex_home_dir.resolve(strict=False) != default_codex_home().resolve(strict=False):
+                popen_kwargs["env"] = {**os.environ, "CODEX_HOME": str(codex_home_dir)}
+
+            stderr_fh = stderr_log_path.open("w", encoding="utf-8", errors="replace")
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stderr=stderr_fh,
+                    **popen_kwargs,
+                )
+            finally:
+                with suppress(OSError):
+                    stderr_fh.close()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             operation = "follow-up" if session_id else "session"
             error = f"Could not start {operation}: {exc}"
             if prompt_path is not None:
                 with suppress(OSError):
                     prompt_path.unlink(missing_ok=True)
+            if stderr_log_path is not None:
+                with suppress(OSError):
+                    if stderr_log_path.is_file() and stderr_log_path.stat().st_size == 0:
+                        stderr_log_path.unlink(missing_ok=True)
             if round_created:
                 with suppress(OSError):
                     delegation_store.update_round(run_id, status="failed", error_summary=error, ended=True)
             return launch_error(error)
 
-        threading.Thread(target=_reap_delegation, args=(process, prompt_path), daemon=True).start()
+        threading.Thread(
+            target=_reap_delegation,
+            args=(process, prompt_path, stderr_log_path, delegation_store.logs_dir),
+            daemon=True,
+        ).start()
         payload: dict[str, Any] = {"started": True, "run_id": run_id}
         if session_id:
             payload["session_id"] = session_id
@@ -529,6 +639,7 @@ def create_server(
         title: str = "",
         mode: str = "workspace-write",
         web_search: bool = False,
+        model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> types.CallToolResult:
         """Start a new conversation from its workspace and initial prompt."""
@@ -548,6 +659,7 @@ def create_server(
             isolation_mode=mode,
             title=effective_title,
             web_search=web_search,
+            model=model,
             reasoning_effort=reasoning_effort,
         )
 
@@ -561,6 +673,7 @@ def create_server(
         session_id: str,
         prompt: str,
         web_search: bool = False,
+        model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> types.CallToolResult:
         session_id = session_id.strip()
@@ -605,6 +718,7 @@ def create_server(
                 title=detail.summary.title,
                 web_search=web_search,
                 session_id=session_id,
+                model=model,
                 reasoning_effort=reasoning_effort,
             )
 
@@ -666,7 +780,11 @@ def create_server(
         structured_output=False,
     )
     def orbit_set_routing_mode(routing_mode: str) -> types.CallToolResult:
-        saved = save_routing_mode(routing_mode, data_dir=resolved_data_dir)
+        saved = save_routing_mode(
+            routing_mode,
+            data_dir=resolved_data_dir,
+            extra_efforts=_catalog_efforts(),
+        )
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=ROUTING_MODE_LABELS[saved])],
             structured_content={
@@ -683,16 +801,21 @@ def create_server(
         structured_output=False,
     )
     def orbit_set_ui_locale(ui_locale: str) -> types.CallToolResult:
-        saved = save_ui_locale(ui_locale, data_dir=resolved_data_dir)
+        saved = save_ui_locale(
+            ui_locale,
+            data_dir=resolved_data_dir,
+            extra_efforts=_catalog_efforts(),
+        )
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=saved)],
             structured_content={"ui_locale": saved},
         )
 
     def _settings_payload(settings: OrbitSettings) -> dict[str, Any]:
+        catalog = read_codex_model_catalog(store.sessions_dir.parent)
         return {
             **settings.to_dict(),
-            "available_models": read_codex_model_catalog(store.sessions_dir.parent),
+            "available_models": catalog,
         }
 
     def settings_result(settings: OrbitSettings) -> types.CallToolResult:
@@ -708,7 +831,7 @@ def create_server(
         structured_output=False,
     )
     def orbit_get_settings() -> types.CallToolResult:
-        return settings_result(load_settings(resolved_data_dir))
+        return settings_result(load_settings(resolved_data_dir, extra_efforts=_catalog_efforts()))
 
     @mcp.tool(
         name="orbit_update_settings",
@@ -728,7 +851,9 @@ def create_server(
         quota_guardrail_enabled: bool | None = None,
         quota_guardrail_threshold_pct: int | None = None,
         reasoning_effort: str | None = None,
+        sync_codex_desktop_sqlite: bool | None = None,
     ) -> types.CallToolResult:
+        extra_efforts = _catalog_efforts()
         updates = {
             "routing_mode": routing_mode,
             "ui_locale": ui_locale,
@@ -737,10 +862,15 @@ def create_server(
             "quota_guardrail_enabled": quota_guardrail_enabled,
             "quota_guardrail_threshold_pct": quota_guardrail_threshold_pct,
             "reasoning_effort": reasoning_effort,
+            "sync_codex_desktop_sqlite": sync_codex_desktop_sqlite,
         }
         fields = {name: value for name, value in updates.items() if value is not None}
         try:
-            settings = save_settings(resolved_data_dir, **fields) if fields else load_settings(resolved_data_dir)
+            settings = (
+                save_settings(resolved_data_dir, extra_efforts=extra_efforts, **fields)
+                if fields
+                else load_settings(resolved_data_dir, extra_efforts=extra_efforts)
+            )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         return settings_result(settings)
@@ -766,9 +896,39 @@ def create_server(
         structured_output=False,
     )
     def orbit_prune_worktrees() -> types.CallToolResult:
-        result = prune_idle_worktrees(delegation_store)
+        with followup_lock:
+            result = prune_idle_worktrees(delegation_store)
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=f"Removed {len(result['removed'])} worktrees")],
+            structured_content=result,
+        )
+
+    @mcp.tool(
+        name="orbit_get_worktree_diff",
+        title="Get Codex Orbit session worktree diff",
+        description="App-only tool: inspect git status and unified diff for a session's managed worktree.",
+        meta=APP_ONLY_META,
+        structured_output=False,
+    )
+    def orbit_get_worktree_diff(session_id: str) -> types.CallToolResult:
+        result = get_session_worktree_diff(delegation_store, session_id.strip())
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text="ok" if result.get("available") else str(result.get("error") or "unavailable"))],
+            structured_content=result,
+        )
+
+    @mcp.tool(
+        name="orbit_remove_worktree",
+        title="Remove Codex Orbit session worktree",
+        description="App-only tool: safely remove a single idle session's managed worktree.",
+        meta=APP_ONLY_META,
+        structured_output=False,
+    )
+    def orbit_remove_worktree(session_id: str) -> types.CallToolResult:
+        with followup_lock:
+            result = remove_session_worktree(delegation_store, session_id.strip())
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text="Worktree removed." if result.get("removed") else str(result.get("error") or "failed"))],
             structured_content=result,
         )
 
@@ -808,7 +968,7 @@ def create_server(
         if not is_fresh:
             _trigger_quota_refresh_async()
         payload.update(
-            settings=_settings_payload(load_settings(resolved_data_dir)),
+            settings=_settings_payload(load_settings(resolved_data_dir, extra_efforts=_catalog_efforts())),
             quota=quota,
             quota_stale=not is_fresh,
             overview=build_profile_overview(store, data_dir=resolved_data_dir, project_dir=project_dir)

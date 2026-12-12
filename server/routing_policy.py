@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -12,22 +13,23 @@ from server.delegation_store import _atomic_write_json, resolve_data_dir
 RoutingMode = Literal["silent_low_cost", "ask", "silent_best"]
 TaskTier = Literal["light", "standard", "complex"]
 UiLocale = Literal["auto", "zh-CN", "zh-TW", "en", "ja"]
-ReasoningEffortSetting = Literal["auto", "low", "medium", "high", "xhigh", "max", "ultra"]
+ReasoningEffortSetting = str
 
 VALID_ROUTING_MODES: tuple[RoutingMode, ...] = ("silent_low_cost", "ask", "silent_best")
 VALID_TASK_TIERS: tuple[TaskTier, ...] = ("light", "standard", "complex")
 VALID_UI_LOCALES = ("auto", "zh", "en", "ja")
-VALID_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max", "ultra")
-VALID_REASONING_EFFORT_SETTINGS: tuple[ReasoningEffortSetting, ...] = (
-    "auto", "low", "medium", "high", "xhigh", "max", "ultra",
+VALID_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+VALID_REASONING_EFFORT_SETTINGS: tuple[str, ...] = (
+    "auto", *VALID_EFFORTS,
 )
 _CANONICAL_UI_LOCALES: tuple[UiLocale, ...] = ("auto", "zh-CN", "zh-TW", "en", "ja")
 DEFAULT_ROUTING_MODE: RoutingMode = "ask"
 DEFAULT_UI_LOCALE: UiLocale = "auto"
 DEFAULT_REASONING_EFFORT: ReasoningEffortSetting = "auto"
 
+MODEL_INHERIT = "inherit"
 MODEL_SOL = "gpt-6.2-sol"
-MODEL_ASTRA = "gpt-6.2-astra"
+MODEL_ASTRA = "gpt-6.3-astra"
 DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT = 15
 
 ROUTING_MODE_LABELS: dict[RoutingMode, str] = {
@@ -46,6 +48,7 @@ class OrbitSettings:
     quota_guardrail_enabled: bool = True
     quota_guardrail_threshold_pct: int = DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT
     reasoning_effort: ReasoningEffortSetting = DEFAULT_REASONING_EFFORT
+    sync_codex_desktop_sqlite: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -90,15 +93,37 @@ def _normalize_ui_locale(value: object) -> UiLocale | None:
 
 
 def _normalize_model(value: object, fallback: str) -> str:
-    return (value.strip() or fallback) if isinstance(value, str) else fallback
+    if not isinstance(value, str):
+        return fallback
+    cleaned = value.strip()
+    if not cleaned:
+        return fallback
+    if cleaned.lower() == MODEL_INHERIT:
+        return MODEL_INHERIT
+    return cleaned
 
 
-def _normalize_reasoning_effort(value: object) -> ReasoningEffortSetting | None:
+def _allowed_effort_settings(extra_efforts: Iterable[str] | None = None) -> set[str]:
+    allowed = set(VALID_REASONING_EFFORT_SETTINGS)
+    if extra_efforts:
+        for item in extra_efforts:
+            if isinstance(item, str):
+                cleaned = item.strip().lower()
+                if cleaned:
+                    allowed.add(cleaned)
+    return allowed
+
+
+def _normalize_reasoning_effort(
+    value: object,
+    *,
+    extra_efforts: Iterable[str] | None = None,
+) -> ReasoningEffortSetting | None:
     if not isinstance(value, str):
         return None
     normalized = value.strip().lower() or DEFAULT_REASONING_EFFORT
-    if normalized in VALID_REASONING_EFFORT_SETTINGS:
-        return cast(ReasoningEffortSetting, normalized)
+    if normalized in _allowed_effort_settings(extra_efforts):
+        return normalized
     return None
 
 
@@ -120,9 +145,14 @@ def _read_settings(path: Path) -> dict[str, object]:
     return raw if isinstance(raw, dict) else {}
 
 
-def _parse_settings(raw: dict[str, object]) -> OrbitSettings:
+def _parse_settings(
+    raw: dict[str, object],
+    *,
+    extra_efforts: Iterable[str] | None = None,
+) -> OrbitSettings:
     mode = raw.get("routing_mode")
     enabled = raw.get("quota_guardrail_enabled")
+    sync_sqlite = raw.get("sync_codex_desktop_sqlite")
     return OrbitSettings(
         routing_mode=cast(RoutingMode, mode) if mode in VALID_ROUTING_MODES else DEFAULT_ROUTING_MODE,
         ui_locale=_normalize_ui_locale(raw.get("ui_locale")) or DEFAULT_UI_LOCALE,
@@ -130,12 +160,20 @@ def _parse_settings(raw: dict[str, object]) -> OrbitSettings:
         escalation_model=_normalize_model(raw.get("escalation_model"), MODEL_ASTRA),
         quota_guardrail_enabled=enabled if isinstance(enabled, bool) else True,
         quota_guardrail_threshold_pct=_normalize_quota_threshold(raw.get("quota_guardrail_threshold_pct")),
-        reasoning_effort=_normalize_reasoning_effort(raw.get("reasoning_effort")) or DEFAULT_REASONING_EFFORT,
+        reasoning_effort=_normalize_reasoning_effort(
+            raw.get("reasoning_effort"),
+            extra_efforts=extra_efforts,
+        ) or DEFAULT_REASONING_EFFORT,
+        sync_codex_desktop_sqlite=sync_sqlite if isinstance(sync_sqlite, bool) else False,
     )
 
 
-def load_settings(data_dir: Path | str | None = None) -> OrbitSettings:
-    return _parse_settings(_read_settings(_settings_path(data_dir)))
+def load_settings(
+    data_dir: Path | str | None = None,
+    *,
+    extra_efforts: Iterable[str] | None = None,
+) -> OrbitSettings:
+    return _parse_settings(_read_settings(_settings_path(data_dir)), extra_efforts=extra_efforts)
 
 
 class _Unset:
@@ -155,6 +193,8 @@ def save_settings(
     quota_guardrail_enabled: bool | None = None,
     quota_guardrail_threshold_pct: int | None = None,
     reasoning_effort: str | None | _Unset = _UNSET,
+    sync_codex_desktop_sqlite: bool | None = None,
+    extra_efforts: Iterable[str] | None = None,
 ) -> OrbitSettings:
     """Persist supplied fields atomically. Blank or None resets model and effort settings."""
     path = _settings_path(data_dir)
@@ -174,12 +214,15 @@ def save_settings(
         raw["escalation_model"] = escalation_model
     if reasoning_effort is not _UNSET:
         effort = (
-            DEFAULT_REASONING_EFFORT if reasoning_effort is None else _normalize_reasoning_effort(reasoning_effort)
+            DEFAULT_REASONING_EFFORT
+            if reasoning_effort is None
+            else _normalize_reasoning_effort(reasoning_effort, extra_efforts=extra_efforts)
         )
         if effort is None:
+            allowed_list = sorted(_allowed_effort_settings(extra_efforts))
             raise ValueError(
                 f"Invalid reasoning_effort {reasoning_effort!r}. "
-                f"Choose from {', '.join(VALID_REASONING_EFFORT_SETTINGS)}."
+                f"Choose from {', '.join(allowed_list)}."
             )
         raw["reasoning_effort"] = effort
     if quota_guardrail_enabled is not None:
@@ -190,7 +233,11 @@ def save_settings(
         if not isinstance(quota_guardrail_threshold_pct, int) or isinstance(quota_guardrail_threshold_pct, bool):
             raise ValueError("quota_guardrail_threshold_pct must be an integer.")
         raw["quota_guardrail_threshold_pct"] = quota_guardrail_threshold_pct
-    settings = _parse_settings(raw)
+    if sync_codex_desktop_sqlite is not None:
+        if not isinstance(sync_codex_desktop_sqlite, bool):
+            raise ValueError("sync_codex_desktop_sqlite must be a boolean.")
+        raw["sync_codex_desktop_sqlite"] = sync_codex_desktop_sqlite
+    settings = _parse_settings(raw, extra_efforts=extra_efforts)
     raw.update(settings.to_dict())
     _atomic_write_json(path, raw)
     return settings
@@ -200,16 +247,26 @@ def load_routing_mode(data_dir: Path | str | None = None) -> RoutingMode:
     return load_settings(data_dir).routing_mode
 
 
-def save_routing_mode(mode: str, data_dir: Path | str | None = None) -> RoutingMode:
-    return save_settings(data_dir, routing_mode=mode).routing_mode
+def save_routing_mode(
+    mode: str,
+    data_dir: Path | str | None = None,
+    *,
+    extra_efforts: Iterable[str] | None = None,
+) -> RoutingMode:
+    return save_settings(data_dir, routing_mode=mode, extra_efforts=extra_efforts).routing_mode
 
 
 def load_ui_locale(data_dir: Path | str | None = None) -> UiLocale:
     return load_settings(data_dir).ui_locale
 
 
-def save_ui_locale(locale: str, data_dir: Path | str | None = None) -> UiLocale:
-    return save_settings(data_dir, ui_locale=locale).ui_locale
+def save_ui_locale(
+    locale: str,
+    data_dir: Path | str | None = None,
+    *,
+    extra_efforts: Iterable[str] | None = None,
+) -> UiLocale:
+    return save_settings(data_dir, ui_locale=locale, extra_efforts=extra_efforts).ui_locale
 
 
 def resolve_route(
@@ -223,15 +280,17 @@ def resolve_route(
     quota_guardrail_enabled: bool = True,
     quota_guardrail_threshold_pct: int = DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT,
     reasoning_effort_override: str | None = None,
+    extra_efforts: Iterable[str] | None = None,
 ) -> RouteDecision:
     """Resolve the model, reasoning effort, and confirmation for a task tier."""
     explicit_effort = None
     if reasoning_effort_override is not None:
-        normalized = _normalize_reasoning_effort(reasoning_effort_override)
+        normalized = _normalize_reasoning_effort(reasoning_effort_override, extra_efforts=extra_efforts)
         if normalized is None:
+            allowed_list = sorted(_allowed_effort_settings(extra_efforts))
             raise ValueError(
                 f"Invalid reasoning_effort {reasoning_effort_override!r}. "
-                f"Choose from {', '.join(VALID_REASONING_EFFORT_SETTINGS)}."
+                f"Choose from {', '.join(allowed_list)}."
             )
         if normalized != DEFAULT_REASONING_EFFORT:
             explicit_effort = normalized
@@ -270,12 +329,17 @@ def resolve_route(
     if routing_mode == "silent_best":
         effort = explicit_effort or ("high" if task_tier == "standard" else "xhigh")
         if low_quota and eff_escalation != eff_default:
+            note = (
+                f"{low_quota} Falling back to local Codex config (inherit)."
+                if eff_default == MODEL_INHERIT
+                else f"{low_quota} Using {eff_default} to conserve quota."
+            )
             return RouteDecision(
                 routing_mode, task_tier, eff_default, effort, False,
                 recommended_model=eff_escalation,
                 reason="Max uses the default model when quota is low.",
                 guardrail_triggered=True,
-                guardrail_note=f"{low_quota} Using {eff_default} to conserve quota.",
+                guardrail_note=note,
             )
         return RouteDecision(
             routing_mode, task_tier, eff_escalation, effort, False,
@@ -286,6 +350,14 @@ def resolve_route(
         return RouteDecision(
             routing_mode, task_tier, eff_default, explicit_effort or ("medium" if is_read_only else "high"), False,
             reason="Balanced uses the default model for standard tasks.",
+        )
+
+    if eff_default == eff_escalation:
+        return RouteDecision(
+            routing_mode, task_tier, eff_default, explicit_effort or "xhigh", False,
+            reason="Balanced skips confirmation when default and escalation models are identical.",
+            guardrail_triggered=low_quota is not None,
+            guardrail_note=low_quota,
         )
 
     return RouteDecision(

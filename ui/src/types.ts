@@ -1,7 +1,7 @@
 export type SessionStatus = "running" | "completed" | "aborted" | "idle";
 export type IsolationMode = "read-only" | "worktree" | "workspace-write";
 export type RoutingMode = "silent_low_cost" | "ask" | "silent_best";
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | (string & {});
 export type ReasoningEffortSetting = "auto" | ReasoningEffort;
 export type UiLocale = "auto" | "zh-CN" | "zh-TW" | "en" | "ja";
 export type ResolvedLocale = "zh-CN" | "zh-TW" | "en" | "ja";
@@ -65,6 +65,7 @@ export interface TurnDetail {
   changed_file_count: number;
   error_reason?: string | null;
   error_code?: string | null;
+  full_output_path?: string | null;
   token_usage?: TokenUsageSummary | null;
 }
 
@@ -140,6 +141,7 @@ export interface ListSessionsResponse {
   quota_guardrail_enabled?: boolean;
   quota_guardrail_threshold_pct?: number;
   reasoning_effort?: ReasoningEffortSetting;
+  sync_codex_desktop_sqlite?: boolean;
 }
 
 export interface ModelCatalogEntry {
@@ -158,6 +160,7 @@ export interface OrbitSettingsResponse {
   quota_guardrail_enabled: boolean;
   quota_guardrail_threshold_pct: number;
   reasoning_effort: ReasoningEffortSetting;
+  sync_codex_desktop_sqlite: boolean;
   available_models: ModelCatalogEntry[];
 }
 
@@ -185,12 +188,30 @@ export interface DoctorReport {
   checks: DoctorCheckItem[];
   settings: Omit<OrbitSettingsResponse, "available_models">;
   available_models: ModelCatalogEntry[];
+  newer_models?: string[];
 }
 
 export interface PruneWorktreesResult {
   removed: string[];
   skipped_running: string[];
   errors: string[];
+}
+
+export interface WorktreeDiffResult {
+  available: boolean;
+  worktree_path?: string | null;
+  branch?: string | null;
+  status_lines?: string[];
+  unmerged_commits?: string[];
+  diff?: string;
+  truncated?: boolean;
+  error?: string | null;
+}
+
+export interface RemoveWorktreeResult {
+  removed: boolean;
+  worktree_path?: string | null;
+  error?: string | null;
 }
 
 export interface SendFollowupResult {

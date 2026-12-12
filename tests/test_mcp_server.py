@@ -71,6 +71,8 @@ def test_mcp_app_metadata_and_zero_token_visibility(tmp_path: Path) -> None:
             "orbit_update_settings",
             "orbit_run_doctor",
             "orbit_prune_worktrees",
+            "orbit_get_worktree_diff",
+            "orbit_remove_worktree",
         ):
             assert app_only_name in by_name
             meta = by_name[app_only_name].meta or {}
@@ -444,7 +446,10 @@ def test_send_followup_registers_round_before_background_spawn(
         assert command[command.index("--source-model") + 1] == "Orbit"
         assert "--delete-prompt-file" in command
         assert ("--web-search" in command) is (not spawn_fails)
-        assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        assert kwargs["stdin"] == kwargs["stdout"] == subprocess.DEVNULL
+        assert hasattr(kwargs["stderr"], "name")
+        assert Path(kwargs["stderr"].name).parent == data_dir / "logs"
+        assert Path(kwargs["stderr"].name).name == f"{run_id}.stderr.log"
         assert kwargs["start_new_session"] is (sys.platform != "win32")
         if sys.platform == "win32":
             assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
@@ -606,7 +611,10 @@ def test_create_session_launch_and_pending_visibility(tmp_path, monkeypatch, mod
             ("--data-dir", str(data_dir.resolve())), ("--source-model", "Orbit"),
         ):
             assert command[command.index(flag) + 1] == expected
-        assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        assert kwargs["stdin"] == kwargs["stdout"] == subprocess.DEVNULL
+        assert hasattr(kwargs["stderr"], "name")
+        assert Path(kwargs["stderr"].name).parent == data_dir / "logs"
+        assert Path(kwargs["stderr"].name).name == f"{run_id}.stderr.log"
         assert kwargs["start_new_session"] is (sys.platform != "win32")
         if sys.platform == "win32":
             assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
@@ -805,3 +813,167 @@ def test_runtime_pointer_preserves_virtualenv_executable(tmp_path: Path, monkeyp
     runtime = json.loads(pointer.read_text(encoding="utf-8"))
     assert runtime["python_bin"] == str(executable)
     assert runtime["data_dir"] == str(data_dir.resolve())
+
+
+@pytest.mark.parametrize("tool", ["orbit_create_session", "orbit_send_followup"])
+@pytest.mark.parametrize("requested_model,expected_flag,expected_pending", [
+    ("gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.3-astra"),
+    (" INHERIT ", "inherit", "inherit"),
+    ("auto", None, None),
+    ("", None, None),
+    (None, None, None),
+])
+def test_session_launch_model_override(
+    tmp_path, followup_session, monkeypatch, tool, requested_model, expected_flag, expected_pending,
+) -> None:
+    sessions_dir, session_id = followup_session
+    data_dir = tmp_path / "data"
+    store = DelegationStore(data_dir)
+    server = create_server(sessions_dir=sessions_dir, data_dir=data_dir)
+    spawned = []
+
+    class BackgroundProcess:
+        def wait(self) -> int:
+            return 0
+
+    def spawn(command, **kwargs):
+        run_id = command[command.index("--run-id") + 1]
+        spawned.append(run_id)
+        [round_rec] = store.get_by_run_id(run_id).rounds
+        assert round_rec.model == expected_pending
+        if expected_flag is None:
+            assert "--model" not in command
+        else:
+            assert command[command.index("--model") + 1] == expected_flag
+        return BackgroundProcess()
+
+    monkeypatch.setattr("server.main.subprocess.Popen", spawn)
+
+    async def verify() -> None:
+        args: dict[str, object] = {"prompt": "Check model override", "model": requested_model}
+        if tool == "orbit_send_followup":
+            args["session_id"] = session_id
+        else:
+            args["workspace_dir"] = str(tmp_path)
+        result = (await server.call_tool(tool, args)).structured_content
+        assert result["started"] is True
+        assert len(spawned) == 1
+
+    asyncio.run(verify())
+
+
+def test_unexpected_exit_surfaces_stderr_log_tail(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    store = DelegationStore(data_dir)
+    log_path = store.logs_dir / "run-crash.stderr.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("Traceback...\nRuntimeError: boom from wrapper\n", encoding="utf-8")
+
+    store.start_round(
+        run_id="run-crash",
+        workspace_dir=str(tmp_path),
+        prompt="Crash test",
+        isolation_mode="read-only",
+        pid=999_999_999,
+        stderr_log_path=str(log_path),
+    )
+    rec = store.get_by_run_id("run-crash", verify_liveness=True)
+    assert rec is not None
+    assert rec.rounds[0].status == "failed"
+    assert "RuntimeError: boom from wrapper" in (rec.rounds[0].error_summary or "")
+
+    # Rejects stderr_log_path pointing outside logs_dir
+    outside_secret = tmp_path / "outside.txt"
+    outside_secret.write_text("SECRET_TOKEN_LEAK", encoding="utf-8")
+    store.start_round(
+        run_id="run-outside",
+        workspace_dir=str(tmp_path),
+        prompt="Outside path",
+        isolation_mode="read-only",
+        pid=999_999_999,
+        stderr_log_path=str(outside_secret),
+    )
+    rec_out = store.get_by_run_id("run-outside", verify_liveness=True)
+    assert rec_out is not None
+    assert "SECRET_TOKEN_LEAK" not in (rec_out.rounds[0].error_summary or "")
+
+
+def test_session_launch_rejects_incompatible_model_effort_combo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "codex"
+    (home / "sessions").mkdir(parents=True)
+    (home / "models_cache.json").write_text(json.dumps({
+        "models": [
+            {"slug": "gpt-6.3-astra", "priority": 1, "supported_reasoning_levels": ["low", "high", "persistent"]},
+            {"slug": "gpt-6.2-sol", "priority": 2, "supported_reasoning_levels": ["low", "medium", "high"]},
+        ]
+    }), encoding="utf-8")
+    server = create_server(sessions_dir=home / "sessions", data_dir=tmp_path / "data")
+    monkeypatch.setattr("server.main.subprocess.Popen", lambda *a, **kw: pytest.fail("must reject before Popen"))
+
+    res = asyncio.run(server.call_tool("orbit_create_session", {
+        "workspace_dir": str(tmp_path),
+        "prompt": "Check combo",
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "persistent",
+    })).structured_content
+    assert res["started"] is False
+    assert "does not support reasoning_effort 'persistent'" in res["error"]
+
+
+def test_session_worktree_diff_and_single_removal(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Orbit"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "orbit@example.test"], cwd=repo, check=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    data_dir = tmp_path / "data"
+    store = DelegationStore(data_dir)
+    store.worktrees_dir.mkdir(parents=True)
+    wt = store.worktrees_dir / "repo-run-wt"
+    subprocess.run(["git", "worktree", "add", "-b", "codex-orbit/run-wt", str(wt), "HEAD"], cwd=repo, check=True, capture_output=True)
+    (wt / "committed.py").write_text("c = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "committed.py"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-m", "feat: branch commit"], cwd=wt, check=True, capture_output=True)
+    (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (wt / "新建文件.txt").write_text("hello untracked\n", encoding="utf-8")
+
+    sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    store.start_round(
+        run_id="run-wt",
+        session_id=sid,
+        workspace_dir=str(repo),
+        worktree_path=str(wt),
+        worktree_branch="codex-orbit/run-wt",
+        prompt="Edit app",
+        isolation_mode="worktree",
+        pid=os.getpid(),
+    )
+    server = create_server(sessions_dir=tmp_path / "sessions", data_dir=data_dir)
+
+    async def verify() -> None:
+        diff_res = (await server.call_tool("orbit_get_worktree_diff", {"session_id": sid})).structured_content
+        assert diff_res["available"] is True
+        assert diff_res["branch"] == "codex-orbit/run-wt"
+        assert any("app.py" in line for line in diff_res["status_lines"])
+        assert any("新建文件.txt" in line for line in diff_res["status_lines"])
+        assert any("feat: branch commit" in line for line in diff_res["unmerged_commits"])
+        assert "-x = 1" in diff_res["diff"] and "+x = 2" in diff_res["diff"]
+        assert "+hello untracked" in diff_res["diff"]
+
+        # Running session refuses worktree removal
+        refused = (await server.call_tool("orbit_remove_worktree", {"session_id": sid})).structured_content
+        assert refused["removed"] is False
+        assert wt.is_dir()
+
+        store.update_round("run-wt", status="completed", ended=True)
+        removed = (await server.call_tool("orbit_remove_worktree", {"session_id": sid})).structured_content
+        assert removed["removed"] is True
+        assert not wt.exists()
+        updated_rec = store.get_by_session_id(sid)
+        assert updated_rec is not None and updated_rec.worktree_path is None
+
+    asyncio.run(verify())

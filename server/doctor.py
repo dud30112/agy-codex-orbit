@@ -11,7 +11,7 @@ from typing import Any
 from server.codex_desktop import query_codex_quota, read_codex_model_catalog
 from server.codex_locator import locate_codex_binary, probe_codex_version
 from server.delegation_store import runtime_pointer_path
-from server.routing_policy import load_settings
+from server.routing_policy import MODEL_INHERIT, load_settings
 from server.session_store import default_codex_home
 
 
@@ -57,8 +57,11 @@ def run_doctor(
     install = Path(plugin_root).expanduser() if plugin_root else (
         Path.home() / ".gemini" / "config" / "plugins" / "agy-codex-orbit"
     )
-    settings = load_settings(data_dir)
     models = read_codex_model_catalog(home)
+    catalog_efforts = [
+        eff for model in models for eff in (model.get("efforts") or ()) if isinstance(eff, str)
+    ]
+    settings = load_settings(data_dir, extra_efforts=catalog_efforts)
     checks: list[dict[str, str]] = []
 
     def add(check_id: str, status: str, summary: str, detail: str) -> None:
@@ -103,11 +106,36 @@ def run_doctor(
         add("codex_quota", "skipped", "Codex quota check was skipped.", "Disabled by the caller.")
 
     catalog_path = home / "models_cache.json"
-    missing = sorted({settings.default_model, settings.escalation_model} - {model["slug"] for model in models})
+    configured_models = {
+        slug for slug in (settings.default_model, settings.escalation_model)
+        if slug and slug != MODEL_INHERIT
+    }
+    visible_slugs = {model["slug"] for model in models}
+    missing = sorted(configured_models - visible_slugs)
+    newer_models: list[str] = []
+    if models and (configured_models & visible_slugs):
+        for model in models:
+            slug = model["slug"]
+            if slug in configured_models:
+                break
+            newer_models.append(slug)
+
     catalog_detail = f"{catalog_path}."
+    if not models:
+        catalog_detail += " Codex model catalog is empty or unreadable."
     if missing:
         catalog_detail += f" Configured models absent from the visible catalog: {', '.join(missing)}."
-    add("model_catalog", "warning" if missing else "ok", f"{len(models)} visible models in the Codex catalog.", catalog_detail)
+    if newer_models:
+        catalog_detail += f" Higher-priority model available: {', '.join(newer_models)}."
+    catalog_summary = f"{len(models)} visible models in the Codex catalog."
+    if newer_models and not missing:
+        catalog_summary = f"{len(models)} visible models (newer available: {newer_models[0]})."
+    add(
+        "model_catalog",
+        "warning" if (not models or missing or newer_models) else "ok",
+        catalog_summary,
+        catalog_detail,
+    )
 
     required = ("plugin.json", "mcp_config.json")
     missing_files = [name for name in required if not (install / name).is_file()]
@@ -137,4 +165,5 @@ def run_doctor(
         "checks": checks,
         "settings": settings.to_dict(),
         "available_models": models,
+        "newer_models": newer_models,
     }

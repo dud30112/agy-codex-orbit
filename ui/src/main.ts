@@ -41,6 +41,7 @@ import type {
   SessionSummary,
   TurnDetail,
   UiLocale,
+  WorktreeDiffResult,
 } from "./types";
 
 interface UiState {
@@ -83,13 +84,23 @@ interface UiState {
   reasoningEffort: ReasoningEffortSetting;
   quotaGuardrailEnabled: boolean;
   quotaGuardrailThresholdPct: number;
+  syncCodexDesktopSqlite: boolean;
   availableModels: ModelCatalogEntry[];
   settingsOpen: boolean;
+  refreshingModels: boolean;
   doctorReport: DoctorReport | null;
   runningDoctor: boolean;
   pruningWorktrees: boolean;
+  removingWorktree: boolean;
+  worktreeDiffModal: {
+    sessionId: string;
+    loading: boolean;
+    data: WorktreeDiffResult | null;
+    error: string | null;
+  } | null;
   followupDraft: string;
   followupWebSearch: boolean;
+  followupModel: string;
   followupEffort: ReasoningEffortSetting;
   sendingFollowup: boolean;
   newProjectOpen: boolean;
@@ -101,6 +112,7 @@ interface UiState {
   newChatTitle: string;
   newChatPrompt: string;
   newChatMode: IsolationMode;
+  newChatModel: string;
   newChatEffort: ReasoningEffortSetting;
   newChatWebSearch: boolean;
   newChatSubmitting: boolean;
@@ -143,17 +155,22 @@ const state: UiState = {
   uiLocale: "auto",
   hostLocale: null,
   defaultModel: "gpt-6.2-sol",
-  escalationModel: "gpt-6.2-astra",
+  escalationModel: "gpt-6.3-astra",
   reasoningEffort: "auto",
   quotaGuardrailEnabled: true,
   quotaGuardrailThresholdPct: 15,
+  syncCodexDesktopSqlite: false,
   availableModels: [],
   settingsOpen: false,
+  refreshingModels: false,
   doctorReport: null,
   runningDoctor: false,
   pruningWorktrees: false,
+  removingWorktree: false,
+  worktreeDiffModal: null,
   followupDraft: "",
   followupWebSearch: false,
+  followupModel: "auto",
   followupEffort: "auto",
   sendingFollowup: false,
   newProjectOpen: false,
@@ -165,6 +182,7 @@ const state: UiState = {
   newChatTitle: "",
   newChatPrompt: "",
   newChatMode: "workspace-write",
+  newChatModel: "auto",
   newChatEffort: "auto",
   newChatWebSearch: false,
   newChatSubmitting: false,
@@ -183,6 +201,9 @@ let toastTimer: number | null = null;
 let listDirty = true;
 let detailDirty = true;
 let hmScrollInitialized = false;
+let settingsVersion = 0;
+let settingsWritesInFlight = 0;
+let worktreeDiffReqId = 0;
 
 function activeLocale(): ResolvedLocale {
   return resolveLocale(state.uiLocale, state.hostLocale);
@@ -349,16 +370,26 @@ function buildCompactSummary(detail: SessionDetail, turn?: TurnDetail): string {
   return lines.join("\n");
 }
 
+function renderToastRoot(): void {
+  const root = document.getElementById("orbit-toast-root");
+  if (!root) return;
+  if (!state.actionToast) {
+    root.innerHTML = "";
+    root.classList.remove("visible");
+    return;
+  }
+  root.innerHTML = `<div class="orbit-toast-pill">${escapeHtml(state.actionToast)}</div>`;
+  root.classList.add("visible");
+}
+
 function showToast(msg: string): void {
   state.actionToast = msg;
-  detailDirty = true;
-  render();
+  renderToastRoot();
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     state.actionToast = null;
-    detailDirty = true;
-    render();
-  }, 2400);
+    renderToastRoot();
+  }, 2600);
 }
 
 function groupByProject(
@@ -513,9 +544,24 @@ function renderLocaleSelect(): string {
   return `<select id="sel-ui-locale" class="ctrl-select" aria-label="${escapeHtml(str.languageAria)}" title="${escapeHtml(str.languageAria)}">${optionsHtml}</select>`;
 }
 
-function renderModelOptions(selectedSlug: string): string {
+function renderModelOptions(
+  selectedSlug: string,
+  options?: { includeInherit?: boolean; includeAuto?: boolean; compactAuto?: boolean },
+): string {
+  const str = getStrings(activeLocale());
   const seen = new Set<string>();
   const items: Array<{ slug: string; label: string }> = [];
+  if (options?.includeAuto) {
+    seen.add("auto");
+    items.push({
+      slug: "auto",
+      label: options.compactAuto ? str.modelAutoShort : str.modelAutoLabel,
+    });
+  }
+  if (options?.includeInherit) {
+    seen.add("inherit");
+    items.push({ slug: "inherit", label: str.modelInheritLabel });
+  }
   for (const m of state.availableModels) {
     if (!m.slug || seen.has(m.slug)) continue;
     seen.add(m.slug);
@@ -535,24 +581,108 @@ function renderModelOptions(selectedSlug: string): string {
     .join("");
 }
 
-const ALL_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const ALL_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
 function getSupportedEfforts(modelSlug?: string | null): ReasoningEffort[] {
-  if (modelSlug) {
+  if (modelSlug && modelSlug !== "auto" && modelSlug !== "inherit") {
     const found = state.availableModels.find((m) => m.slug === modelSlug);
     if (found && found.efforts.length > 0) {
-      const valid = found.efforts.filter((e): e is ReasoningEffort =>
-        (ALL_EFFORTS as readonly string[]).includes(e),
-      );
-      if (valid.length > 0) return valid;
+      const valid = found.efforts
+        .map((e) => e.trim())
+        .filter((e): e is ReasoningEffort => e.length > 0);
+      if (valid.length > 0) return Array.from(new Set(valid));
     }
   }
-  return ALL_EFFORTS;
+  const catalogEfforts: ReasoningEffort[] = [];
+  for (const m of state.availableModels) {
+    for (const e of m.efforts) {
+      const cleaned = e.trim();
+      if (cleaned && !catalogEfforts.includes(cleaned)) {
+        catalogEfforts.push(cleaned);
+      }
+    }
+  }
+  return catalogEfforts.length > 0 ? catalogEfforts : ALL_EFFORTS;
+}
+
+function getSupportedEffortsForModels(modelSlugs: Array<string | null | undefined>): ReasoningEffort[] {
+  if (modelSlugs.length === 0) return getSupportedEfforts(null);
+  const union: ReasoningEffort[] = [];
+  for (const slug of modelSlugs) {
+    if (!slug || slug === "auto" || slug === "inherit") {
+      return getSupportedEfforts(null);
+    }
+    const found = state.availableModels.find((m) => m.slug === slug);
+    if (!found || found.efforts.length === 0) {
+      return getSupportedEfforts(null);
+    }
+    for (const eff of found.efforts) {
+      const cleaned = eff.trim();
+      if (cleaned && !union.includes(cleaned)) {
+        union.push(cleaned);
+      }
+    }
+  }
+  return union.length > 0 ? union : getSupportedEfforts(null);
+}
+
+function getPolicyEfforts(
+  defaultModel = state.defaultModel,
+  escalationModel = state.escalationModel,
+): ReasoningEffort[] {
+  return getSupportedEffortsForModels([defaultModel, escalationModel]);
+}
+
+function getAutoModelEfforts(): ReasoningEffort[] {
+  if (state.routingMode === "silent_low_cost") {
+    return getSupportedEfforts(state.defaultModel);
+  }
+  if (state.routingMode === "silent_best") {
+    return getSupportedEfforts(state.escalationModel);
+  }
+  return getPolicyEfforts();
+}
+
+function getNewerTopPriorityModel(): ModelCatalogEntry | null {
+  if (state.availableModels.length === 0) return null;
+  if (state.defaultModel === "inherit" && state.escalationModel === "inherit") return null;
+  const top = state.availableModels[0];
+  if (!top?.slug) return null;
+  if (top.slug === state.defaultModel || top.slug === state.escalationModel) return null;
+  return top;
+}
+
+function reconcileEffortForEfforts(
+  effort: ReasoningEffortSetting,
+  supportedEfforts: ReasoningEffort[],
+): ReasoningEffortSetting {
+  if (effort === "auto" || supportedEfforts.length === 0) {
+    return effort;
+  }
+  const normalized = supportedEfforts.map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (normalized.length > 0 && !normalized.includes(effort.toLowerCase())) {
+    return "auto";
+  }
+  return effort;
+}
+
+function reconcileEffortForModel(
+  effort: ReasoningEffortSetting,
+  modelSlug?: string | null,
+): ReasoningEffortSetting {
+  if (effort === "auto" || !modelSlug || modelSlug === "auto" || modelSlug === "inherit") {
+    return effort;
+  }
+  const found = state.availableModels.find((m) => m.slug === modelSlug);
+  if (!found || found.efforts.length === 0) {
+    return effort;
+  }
+  return reconcileEffortForEfforts(effort, found.efforts);
 }
 
 function renderEffortOptions(
   selected: ReasoningEffortSetting,
-  modelSlug?: string | null,
+  modelOrEfforts?: string | ReasoningEffort[] | null,
   compactAuto = false,
 ): string {
   const loc = activeLocale();
@@ -563,7 +693,10 @@ function renderEffortOptions(
       : str.reasoningEffortAutoShort
     : str.reasoningEffortAuto;
 
-  const efforts = [...getSupportedEfforts(modelSlug)];
+  const baseEfforts = Array.isArray(modelOrEfforts)
+    ? modelOrEfforts
+    : getSupportedEfforts(modelOrEfforts);
+  const efforts = [...baseEfforts];
   if (selected !== "auto" && !efforts.includes(selected)) {
     efforts.push(selected);
   }
@@ -616,25 +749,33 @@ function renderSettingsPopover(): string {
   }
 
   const worktreeCount = state.overview?.insights.worktree_count ?? 0;
+  const newerModel = getNewerTopPriorityModel();
+  const newerBannerHtml = newerModel
+    ? `<div class="newer-model-banner" title="${escapeHtml(newerModel.description || newerModel.slug)}">${escapeHtml(str.newerModelBanner(newerModel.display_name !== newerModel.slug ? `${newerModel.display_name} (${newerModel.slug})` : newerModel.slug))}</div>`
+    : "";
 
   return `
     <div class="settings-popover" id="settings-popover" role="dialog" aria-label="${escapeHtml(str.settingsTitle)}">
       <div class="settings-header">
         <span class="settings-title">${escapeHtml(str.settingsTitle)}</span>
-        <button class="icon-btn" id="btn-close-settings" type="button" aria-label="Close">×</button>
+        <div class="settings-header-actions">
+          <button class="icon-btn" id="btn-refresh-models" type="button" aria-label="${escapeHtml(str.refreshModelsTip)}" title="${escapeHtml(str.refreshModelsTip)}"${state.refreshingModels ? " disabled" : ""}>↻</button>
+          <button class="icon-btn" id="btn-close-settings" type="button" aria-label="Close">×</button>
+        </div>
       </div>
       <div class="settings-section">
+        ${newerBannerHtml}
         <label class="settings-field">
           <span>${escapeHtml(str.defaultModelLabel)}</span>
-          <select id="sel-default-model" class="ctrl-select">${renderModelOptions(state.defaultModel)}</select>
+          <select id="sel-default-model" class="ctrl-select">${renderModelOptions(state.defaultModel, { includeInherit: true })}</select>
         </label>
         <label class="settings-field">
           <span>${escapeHtml(str.escalationModelLabel)}</span>
-          <select id="sel-escalation-model" class="ctrl-select">${renderModelOptions(state.escalationModel)}</select>
+          <select id="sel-escalation-model" class="ctrl-select">${renderModelOptions(state.escalationModel, { includeInherit: true })}</select>
         </label>
         <label class="settings-field">
           <span>${escapeHtml(str.reasoningEffortLabel)}</span>
-          <select id="sel-default-effort" class="ctrl-select">${renderEffortOptions(state.reasoningEffort, state.defaultModel, false)}</select>
+          <select id="sel-default-effort" class="ctrl-select">${renderEffortOptions(state.reasoningEffort, getPolicyEfforts(), false)}</select>
         </label>
         <div class="settings-inline-row">
           <label class="toggle-label">
@@ -642,6 +783,12 @@ function renderSettingsPopover(): string {
             <span>${escapeHtml(str.guardrailLabel)}</span>
           </label>
           <select id="sel-guardrail-threshold" class="ctrl-select" aria-label="${escapeHtml(str.guardrailThresholdLabel)}"${state.quotaGuardrailEnabled ? "" : " disabled"}>${thresholdOpts}</select>
+        </div>
+        <div class="settings-inline-row">
+          <label class="toggle-label" title="${escapeHtml(str.syncDesktopSqliteTip)}">
+            <input id="chk-desktop-sqlite-sync" type="checkbox" ${state.syncCodexDesktopSqlite ? "checked" : ""} />
+            <span>${escapeHtml(str.syncDesktopSqliteLabel)}</span>
+          </label>
         </div>
       </div>
       <div class="settings-section">
@@ -1049,6 +1196,11 @@ function renderTurnSection(turn: TurnDetail, isLatest: boolean, sessionId: strin
   const durMeta = turn.duration_ms ? `<span>${formatDuration(turn.duration_ms)}</span>` : "";
 
   const canHandoff = state.canUpdateContext || state.canSendMessage;
+  const fullOutputBtn = turn.full_output_path
+    ? canHandoff
+      ? `<button class="turn-action-btn" data-open-file="${escapeHtml(turn.full_output_path)}" type="button" title="${escapeHtml(str.openFullOutputTip)}">${escapeHtml(str.openFullOutput)}</button>`
+      : `<button class="turn-action-btn" data-copy-path="${escapeHtml(turn.full_output_path)}" type="button" title="${escapeHtml(str.copyFullOutputTip)}">${escapeHtml(str.openFullOutput)}</button>`
+    : "";
   const turnHandoffBtn = canHandoff
     ? `<button class="turn-action-btn" data-handoff-turn="${escapeHtml(turn.turn_id)}" type="button" title="${escapeHtml(str.handoffRoundTip)}">${escapeHtml(str.handoffRound)}</button>`
     : "";
@@ -1139,6 +1291,7 @@ function renderTurnSection(turn: TurnDetail, isLatest: boolean, sessionId: strin
           ${isoBadge}
         </div>
         <div class="turn-header-right">
+          ${fullOutputBtn}
           ${turnHandoffBtn}
           ${modelMeta}
           ${effortMeta}
@@ -1168,6 +1321,11 @@ function renderFollowupComposer(d: SessionDetail): string {
       ? str.followupRunningPlaceholder
       : str.followupPlaceholder;
 
+  const followupEffortChoices =
+    state.followupModel && state.followupModel !== "auto"
+      ? getSupportedEfforts(state.followupModel)
+      : getAutoModelEfforts();
+
   return `
     <div class="followup-dock">
       <div class="followup-box${disabled ? " disabled" : ""}">
@@ -1182,12 +1340,19 @@ function renderFollowupComposer(d: SessionDetail): string {
         <div class="followup-footer">
           <div class="followup-footer-left">
             <select
+              id="sel-followup-model"
+              class="ctrl-select followup-model-select"
+              aria-label="${escapeHtml(str.modelSelectAria)}"
+              title="${escapeHtml(str.modelSelectAria)}"
+              ${disabled ? "disabled" : ""}
+            >${renderModelOptions(state.followupModel, { includeAuto: true, includeInherit: true, compactAuto: true })}</select>
+            <select
               id="sel-followup-effort"
               class="ctrl-select followup-effort-select"
               aria-label="${escapeHtml(str.reasoningEffortAria)}"
               title="${escapeHtml(str.reasoningEffortTip)}"
               ${disabled ? "disabled" : ""}
-            >${renderEffortOptions(state.followupEffort, d.summary.model, true)}</select>
+            >${renderEffortOptions(state.followupEffort, followupEffortChoices, true)}</select>
             <label class="toggle-label followup-web-toggle" title="${escapeHtml(str.followupWebSearchTip)}">
               <input id="chk-followup-web" type="checkbox" ${state.followupWebSearch ? "checked" : ""} ${disabled ? "disabled" : ""} />
               <span>${escapeHtml(str.followupWebSearch)}</span>
@@ -1223,12 +1388,17 @@ function renderSessionDetailPane(): string {
   const isCancelling = Boolean(canCancel && state.cancellingRunId === d.summary.active_run_id);
 
   const actionButtons: string[] = [];
-  if (state.actionToast) {
-    actionButtons.push(`<span class="action-toast">${escapeHtml(state.actionToast)}</span>`);
-  }
   if (canCancel) {
     actionButtons.push(
       `<button class="action-btn danger" id="btn-cancel-run" type="button" ${isCancelling ? "disabled" : ""}>${escapeHtml(isCancelling ? str.cancelling : str.cancelTask)}</button>`,
+    );
+  }
+  if (d.summary.worktree_path) {
+    actionButtons.push(
+      `<button class="action-btn" id="btn-worktree-diff" type="button" title="${escapeHtml(d.summary.worktree_path)}">${escapeHtml(str.viewWorktreeDiff)}</button>`,
+    );
+    actionButtons.push(
+      `<button class="action-btn" id="btn-remove-worktree" type="button" ${canCancel || state.removingWorktree ? "disabled" : ""}>${escapeHtml(state.removingWorktree ? str.removingWorktree : str.removeWorktreeBtn)}</button>`,
     );
   }
   if (state.canUpdateContext) {
@@ -1328,6 +1498,58 @@ function renderOrbitModal(): string {
   const loc = activeLocale();
   const str = getStrings(loc);
 
+  if (state.worktreeDiffModal) {
+    const m = state.worktreeDiffModal;
+    let bodyHtml = `<div class="orbit-modal-sub">${escapeHtml(str.worktreeDiffLoading)}</div>`;
+    if (!m.loading) {
+      if (m.error) {
+        bodyHtml = `<div class="orbit-modal-error">${escapeHtml(m.error)}</div>`;
+      } else if (m.data) {
+        const statusLines = m.data.status_lines ?? [];
+        const unmergedCommits = m.data.unmerged_commits ?? [];
+        const diffText = (m.data.diff ?? "").trim();
+        const unmergedHtml =
+          unmergedCommits.length > 0
+            ? `<div class="newer-model-banner">${escapeHtml(str.worktreeUnmergedCommits(unmergedCommits.length))}</div><pre class="worktree-diff-status">${escapeHtml(unmergedCommits.join("\n"))}</pre>`
+            : "";
+        const statusHtml =
+          statusLines.length > 0
+            ? `<pre class="worktree-diff-status">${escapeHtml(statusLines.join("\n"))}</pre>`
+            : "";
+        const truncHtml = m.data.truncated
+          ? `<div class="newer-model-banner">${escapeHtml(str.worktreeDiffTruncated)}</div>`
+          : "";
+        const diffHtml = diffText
+          ? `<pre class="worktree-diff-pre">${escapeHtml(diffText)}</pre>`
+          : statusLines.length === 0 && unmergedCommits.length === 0
+            ? `<div class="orbit-modal-sub">${escapeHtml(str.worktreeDiffEmpty)}</div>`
+            : "";
+        bodyHtml = `${unmergedHtml}${statusHtml}${truncHtml}${diffHtml}`;
+      }
+    }
+    const subTitle = [m.data?.branch ? `@${m.data.branch}` : "", m.data?.worktree_path || ""]
+      .filter(Boolean)
+      .join(" · ");
+    return `
+      <div id="orbit-modal-backdrop" class="orbit-modal-backdrop">
+        <div class="orbit-modal worktree-diff-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(str.worktreeDiffTitle)}">
+          <div class="orbit-modal-header">
+            <div class="orbit-modal-title-wrap">
+              <h3>${escapeHtml(str.worktreeDiffTitle)}</h3>
+              ${subTitle ? `<span class="orbit-modal-sub" title="${escapeHtml(subTitle)}">${escapeHtml(subTitle)}</span>` : ""}
+            </div>
+            <button id="btn-close-orbit-modal" class="icon-btn" type="button" aria-label="${escapeHtml(str.closeBtn)}">×</button>
+          </div>
+          <div class="orbit-modal-body">
+            ${bodyHtml}
+          </div>
+          <div class="orbit-modal-footer">
+            <button id="btn-cancel-orbit-modal" class="btn-secondary" type="button">${escapeHtml(str.closeBtn)}</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
   if (state.newProjectOpen) {
     const errHtml = state.newProjectError
       ? `<div class="orbit-modal-error">${escapeHtml(state.newProjectError)}</div>`
@@ -1394,8 +1616,12 @@ function renderOrbitModal(): string {
                 <select id="new-chat-mode-select" class="ctrl-select">${modeOptions}</select>
               </label>
               <label class="orbit-field orbit-field-inline">
+                <span>${escapeHtml(str.modelSelectAria)}</span>
+                <select id="new-chat-model-select" class="ctrl-select">${renderModelOptions(state.newChatModel, { includeAuto: true, includeInherit: true })}</select>
+              </label>
+              <label class="orbit-field orbit-field-inline">
                 <span>${escapeHtml(str.reasoningEffortAria)}</span>
-                <select id="new-chat-effort-select" class="ctrl-select">${renderEffortOptions(state.newChatEffort, state.defaultModel, false)}</select>
+                <select id="new-chat-effort-select" class="ctrl-select">${renderEffortOptions(state.newChatEffort, state.newChatModel !== "auto" ? getSupportedEfforts(state.newChatModel) : getAutoModelEfforts(), false)}</select>
               </label>
               <label class="orbit-check">
                 <input id="new-chat-web-search" type="checkbox"${state.newChatWebSearch ? " checked" : ""} />
@@ -1465,6 +1691,7 @@ async function handleCreateSession(): Promise<void> {
       state.newChatMode,
       state.newChatWebSearch,
       state.newChatEffort,
+      state.newChatModel,
     );
     if (!res.started || !res.run_id) {
       state.newChatError = res.error || "Could not start conversation.";
@@ -1473,6 +1700,7 @@ async function handleCreateSession(): Promise<void> {
     state.newChatProject = null;
     state.newChatTitle = "";
     state.newChatPrompt = "";
+    state.newChatModel = "auto";
     state.newChatEffort = "auto";
     state.expandedGroups.add(projectDir);
     state.autoFollow = true;
@@ -1545,19 +1773,62 @@ async function handleSendSummary(turn?: TurnDetail): Promise<void> {
 
 async function handleOpenFile(filePath: string): Promise<void> {
   if (!appInstance || !state.detail) return;
+  const str = getStrings(activeLocale());
   const baseDir = state.detail.summary.worktree_path || state.detail.summary.project_dir;
   const uri = toFileUri(filePath, baseDir);
-  if (!uri) return;
+  if (!uri) {
+    showToast(str.toastOpenFileFailed(filePath));
+    return;
+  }
   try {
-    await appInstance.request(
+    const res = await appInstance.request(
       {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri },
       } as unknown as Parameters<App["request"]>[0],
       toggleAuxPaneResultSchema,
     );
+    if (res?.isError) {
+      showToast(str.toastOpenFileFailed(filePath));
+    }
   } catch {
-    // Gracefully ignore on surfaces without aux-pane file view.
+    showToast(str.toastOpenFileFailed(filePath));
+  }
+}
+
+function copyTextFallback(text: string): boolean {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
+async function handleCopyPath(filePath: string): Promise<void> {
+  const str = getStrings(activeLocale());
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(filePath);
+      showToast(str.toastPathCopied);
+      return;
+    }
+  } catch {
+    // Fall back to execCommand copy in sandboxed webviews.
+  }
+  if (copyTextFallback(filePath)) {
+    showToast(str.toastPathCopied);
+  } else {
+    showToast(str.toastCopyPathFailed(filePath));
   }
 }
 
@@ -1566,21 +1837,41 @@ async function handleRoutingModeChange(nextMode: RoutingMode): Promise<void> {
   const loc = activeLocale();
   const str = getStrings(loc);
   const prev = state.routingMode;
+  const reqVersion = ++settingsVersion;
+  settingsWritesInFlight += 1;
+  let shouldResync = false;
   state.routingMode = nextMode;
   detailDirty = true;
   render();
   try {
     const res = await api.setRoutingMode(nextMode);
-    state.routingMode = res.routing_mode;
-    showToast(str.toastModeSwitched(routingModeLabel(res.routing_mode, loc)));
+    if (reqVersion === settingsVersion) {
+      state.routingMode = res.routing_mode;
+      detailDirty = true;
+      render();
+      showToast(str.toastModeSwitched(routingModeLabel(res.routing_mode, loc)));
+    }
   } catch (err) {
-    state.routingMode = prev;
+    if (reqVersion === settingsVersion) {
+      state.routingMode = prev;
+      detailDirty = true;
+      render();
+    } else {
+      shouldResync = true;
+    }
     showToast(str.toastSwitchFailed(err instanceof Error ? err.message : String(err)));
+  } finally {
+    settingsWritesInFlight = Math.max(0, settingsWritesInFlight - 1);
+    if (shouldResync && settingsWritesInFlight === 0) {
+      void refreshSettings(false);
+    }
   }
 }
 
 async function handleUiLocaleChange(nextLocale: UiLocale): Promise<void> {
   if (!api) return;
+  settingsVersion += 1;
+  settingsWritesInFlight += 1;
   state.uiLocale = nextLocale;
   applyLocaleToDocument();
   listDirty = true;
@@ -1590,6 +1881,8 @@ async function handleUiLocaleChange(nextLocale: UiLocale): Promise<void> {
     await api.setUiLocale(nextLocale);
   } catch {
     // Keep local selection even if persistence fails transiently.
+  } finally {
+    settingsWritesInFlight = Math.max(0, settingsWritesInFlight - 1);
   }
 }
 
@@ -1601,6 +1894,7 @@ function applySettingsSnapshot(s: {
   reasoning_effort?: ReasoningEffortSetting;
   quota_guardrail_enabled?: boolean;
   quota_guardrail_threshold_pct?: number;
+  sync_codex_desktop_sqlite?: boolean;
   available_models?: ModelCatalogEntry[];
 }): void {
   let localeChanged = false;
@@ -1639,23 +1933,57 @@ function applySettingsSnapshot(s: {
     state.quotaGuardrailThresholdPct = s.quota_guardrail_threshold_pct;
     detailDirty = true;
   }
-  if (s.available_models !== undefined) {
-    state.availableModels = s.available_models;
+  if (
+    typeof s.sync_codex_desktop_sqlite === "boolean" &&
+    s.sync_codex_desktop_sqlite !== state.syncCodexDesktopSqlite
+  ) {
+    state.syncCodexDesktopSqlite = s.sync_codex_desktop_sqlite;
     detailDirty = true;
+  }
+  if (s.available_models !== undefined) {
+    const changed = JSON.stringify(s.available_models) !== JSON.stringify(state.availableModels);
+    if (changed) {
+      state.availableModels = s.available_models;
+      detailDirty = true;
+    }
   }
   if (localeChanged) {
     applyLocaleToDocument();
   }
 }
 
-async function refreshSettings(): Promise<void> {
+async function refreshSettings(notify = false): Promise<void> {
   if (!api) return;
+  const str = getStrings(activeLocale());
+  const startVersion = settingsVersion;
+  if (notify) {
+    state.refreshingModels = true;
+    detailDirty = true;
+    render();
+  }
   try {
     const s = await api.getSettings();
-    applySettingsSnapshot(s);
-    render();
-  } catch {
-    // Non-fatal: keep defaults when host/tool call fails transiently.
+    if (settingsWritesInFlight > 0 || settingsVersion !== startVersion) {
+      applySettingsSnapshot({ available_models: s.available_models });
+    } else {
+      applySettingsSnapshot(s);
+    }
+    if (notify) {
+      render();
+      showToast(str.toastModelsRefreshed);
+    } else if (detailDirty) {
+      render();
+    }
+  } catch (err) {
+    if (notify) {
+      showToast(str.toastSwitchFailed(err instanceof Error ? err.message : String(err)));
+    }
+  } finally {
+    if (notify) {
+      state.refreshingModels = false;
+      detailDirty = true;
+      render();
+    }
   }
 }
 
@@ -1665,32 +1993,97 @@ async function handleUpdateSettings(patch: {
   reasoning_effort?: ReasoningEffortSetting;
   quota_guardrail_enabled?: boolean;
   quota_guardrail_threshold_pct?: number;
+  sync_codex_desktop_sqlite?: boolean;
 }): Promise<void> {
   if (!api) return;
   const str = getStrings(activeLocale());
+  const prev = {
+    defaultModel: state.defaultModel,
+    escalationModel: state.escalationModel,
+    reasoningEffort: state.reasoningEffort,
+    quotaGuardrailEnabled: state.quotaGuardrailEnabled,
+    quotaGuardrailThresholdPct: state.quotaGuardrailThresholdPct,
+    syncCodexDesktopSqlite: state.syncCodexDesktopSqlite,
+  };
+  if (patch.default_model !== undefined) state.defaultModel = patch.default_model;
+  if (patch.escalation_model !== undefined) state.escalationModel = patch.escalation_model;
+  if (patch.reasoning_effort !== undefined) state.reasoningEffort = patch.reasoning_effort;
+  if (patch.quota_guardrail_enabled !== undefined) {
+    state.quotaGuardrailEnabled = patch.quota_guardrail_enabled;
+  }
+  if (patch.quota_guardrail_threshold_pct !== undefined) {
+    state.quotaGuardrailThresholdPct = patch.quota_guardrail_threshold_pct;
+  }
+  if (patch.sync_codex_desktop_sqlite !== undefined) {
+    state.syncCodexDesktopSqlite = patch.sync_codex_desktop_sqlite;
+  }
+  detailDirty = true;
+  render();
+
+  const reqVersion = ++settingsVersion;
+  settingsWritesInFlight += 1;
+  let shouldResync = false;
   try {
     const updated = await api.updateSettings(patch);
-    state.defaultModel = updated.default_model;
-    state.escalationModel = updated.escalation_model;
-    state.reasoningEffort = updated.reasoning_effort ?? state.reasoningEffort;
-    state.quotaGuardrailEnabled = updated.quota_guardrail_enabled;
-    state.quotaGuardrailThresholdPct = updated.quota_guardrail_threshold_pct;
-    state.availableModels = updated.available_models ?? state.availableModels;
-    detailDirty = true;
-    render();
-    showToast(str.toastSettingsSaved);
+    if (updated.available_models !== undefined) {
+      state.availableModels = updated.available_models;
+    }
+    if (reqVersion === settingsVersion) {
+      state.defaultModel = updated.default_model;
+      state.escalationModel = updated.escalation_model;
+      state.reasoningEffort = updated.reasoning_effort ?? state.reasoningEffort;
+      state.quotaGuardrailEnabled = updated.quota_guardrail_enabled;
+      state.quotaGuardrailThresholdPct = updated.quota_guardrail_threshold_pct;
+      state.syncCodexDesktopSqlite = updated.sync_codex_desktop_sqlite;
+      detailDirty = true;
+      render();
+      showToast(str.toastSettingsSaved);
+    }
   } catch (err) {
+    if (reqVersion === settingsVersion) {
+      if (patch.default_model !== undefined) state.defaultModel = prev.defaultModel;
+      if (patch.escalation_model !== undefined) state.escalationModel = prev.escalationModel;
+      if (patch.reasoning_effort !== undefined) state.reasoningEffort = prev.reasoningEffort;
+      if (patch.quota_guardrail_enabled !== undefined) {
+        state.quotaGuardrailEnabled = prev.quotaGuardrailEnabled;
+      }
+      if (patch.quota_guardrail_threshold_pct !== undefined) {
+        state.quotaGuardrailThresholdPct = prev.quotaGuardrailThresholdPct;
+      }
+      if (patch.sync_codex_desktop_sqlite !== undefined) {
+        state.syncCodexDesktopSqlite = prev.syncCodexDesktopSqlite;
+      }
+      detailDirty = true;
+      render();
+    } else {
+      shouldResync = true;
+    }
     showToast(str.toastSwitchFailed(err instanceof Error ? err.message : String(err)));
+  } finally {
+    settingsWritesInFlight = Math.max(0, settingsWritesInFlight - 1);
+    if (shouldResync && settingsWritesInFlight === 0) {
+      void refreshSettings(false);
+    }
   }
 }
 
 async function handleRunDoctor(): Promise<void> {
   if (!api || state.runningDoctor) return;
+  const startVersion = settingsVersion;
   state.runningDoctor = true;
   detailDirty = true;
   render();
   try {
-    state.doctorReport = await api.runDoctor();
+    const report = await api.runDoctor();
+    state.doctorReport = report;
+    if (settingsWritesInFlight === 0 && settingsVersion === startVersion) {
+      applySettingsSnapshot({
+        ...report.settings,
+        available_models: report.available_models,
+      });
+    } else {
+      applySettingsSnapshot({ available_models: report.available_models });
+    }
   } catch (err) {
     const str = getStrings(activeLocale());
     showToast(str.toastSwitchFailed(err instanceof Error ? err.message : String(err)));
@@ -1710,13 +2103,98 @@ async function handlePruneWorktrees(): Promise<void> {
   try {
     const res = await api.pruneWorktrees();
     showToast(str.pruneResultToast(res.removed.length, res.skipped_running.length));
-    if (!state.selectedSessionId) {
+    if (state.selectedSessionId) {
+      const sid = state.selectedSessionId;
+      const fresh = await api.getSessionDetail(sid);
+      if (state.selectedSessionId === sid && fresh) {
+        state.detail = fresh.detail;
+        state.detailMetaTs = fresh.metaTs;
+      }
+    }
+    await refreshSessions(false);
+    if (!state.selectedSessionId || state.overview !== null) {
       await refreshProfileOverview();
     }
   } catch (err) {
     showToast(str.toastSwitchFailed(err instanceof Error ? err.message : String(err)));
   } finally {
     state.pruningWorktrees = false;
+    detailDirty = true;
+    render();
+  }
+}
+
+function closeWorktreeDiffModal(): boolean {
+  if (!state.worktreeDiffModal) return false;
+  worktreeDiffReqId += 1;
+  state.worktreeDiffModal = null;
+  return true;
+}
+
+async function handleViewWorktreeDiff(): Promise<void> {
+  if (!api || !state.detail) return;
+  const str = getStrings(activeLocale());
+  const sessionId = state.detail.summary.session_id;
+  const reqId = ++worktreeDiffReqId;
+  state.worktreeDiffModal = { sessionId, loading: true, data: null, error: null };
+  renderModalRoot();
+  try {
+    const res = await api.getWorktreeDiff(sessionId);
+    if (reqId !== worktreeDiffReqId || state.worktreeDiffModal?.sessionId !== sessionId) return;
+    if (!res.available) {
+      state.worktreeDiffModal = {
+        sessionId,
+        loading: false,
+        data: res,
+        error: res.error || str.worktreeDiffReadFailed,
+      };
+    } else {
+      state.worktreeDiffModal = { sessionId, loading: false, data: res, error: null };
+    }
+  } catch (err) {
+    if (reqId !== worktreeDiffReqId || state.worktreeDiffModal?.sessionId !== sessionId) return;
+    state.worktreeDiffModal = {
+      sessionId,
+      loading: false,
+      data: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  renderModalRoot();
+}
+
+async function handleRemoveSessionWorktree(): Promise<void> {
+  if (!api || !state.detail || state.removingWorktree) return;
+  const str = getStrings(activeLocale());
+  const sessionId = state.detail.summary.session_id;
+  state.removingWorktree = true;
+  detailDirty = true;
+  render();
+  try {
+    const res = await api.removeWorktree(sessionId);
+    if (!res.removed) {
+      showToast(str.toastWorktreeRemoveFailed(res.error || "Unknown error"));
+      return;
+    }
+    if (state.worktreeDiffModal?.sessionId === sessionId && closeWorktreeDiffModal()) {
+      renderModalRoot();
+    }
+    showToast(res.error ? str.toastWorktreeRemovedWithWarn(res.error) : str.toastWorktreeRemoved);
+    if (state.selectedSessionId === sessionId) {
+      const fresh = await api.getSessionDetail(sessionId);
+      if (state.selectedSessionId === sessionId && fresh) {
+        state.detail = fresh.detail;
+        state.detailMetaTs = fresh.metaTs;
+      }
+    }
+    await refreshSessions(false);
+    if (state.overview !== null) {
+      await refreshProfileOverview();
+    }
+  } catch (err) {
+    showToast(str.toastWorktreeRemoveFailed(err instanceof Error ? err.message : String(err)));
+  } finally {
+    state.removingWorktree = false;
     detailDirty = true;
     render();
   }
@@ -1741,6 +2219,7 @@ async function handleSendFollowup(): Promise<void> {
       text,
       state.followupWebSearch,
       state.followupEffort,
+      state.followupModel,
     );
     if (!res.started) {
       showToast(str.toastFollowupFailed(res.error || "Unknown error"));
@@ -1765,6 +2244,9 @@ function openOverview(): void {
   state.selectedSessionId = null;
   state.detail = null;
   state.sidebarOpen = false;
+  if (closeWorktreeDiffModal()) {
+    renderModalRoot();
+  }
   hmScrollInitialized = false;
   listDirty = true;
   detailDirty = true;
@@ -1801,6 +2283,7 @@ function mountShell(): void {
       </aside>
       <main id="main-pane" class="main"></main>
       <div id="orbit-modal-root"></div>
+      <div id="orbit-toast-root" class="orbit-toast-root" role="status" aria-live="polite" aria-atomic="true"></div>
     </div>`;
 
   document.getElementById("btn-nav-home")?.addEventListener("click", () => {
@@ -1911,6 +2394,14 @@ function mountShell(): void {
       void handleCancelActiveRun();
       return;
     }
+    if (target.closest("#btn-worktree-diff")) {
+      void handleViewWorktreeDiff();
+      return;
+    }
+    if (target.closest("#btn-remove-worktree")) {
+      void handleRemoveSessionWorktree();
+      return;
+    }
     if (target.closest("#btn-attach-summary")) {
       void handleAttachSummary();
       return;
@@ -1925,11 +2416,15 @@ function mountShell(): void {
     }
     if (target.closest("#btn-settings")) {
       state.settingsOpen = !state.settingsOpen;
-      if (state.settingsOpen && state.availableModels.length === 0) {
-        void refreshSettings();
+      if (state.settingsOpen) {
+        void refreshSettings(false);
       }
       detailDirty = true;
       render();
+      return;
+    }
+    if (target.closest("#btn-refresh-models")) {
+      void refreshSettings(true);
       return;
     }
     if (target.closest("#btn-close-settings")) {
@@ -2018,6 +2513,13 @@ function mountShell(): void {
       return;
     }
 
+    const copyPathBtn = target.closest<HTMLElement>("[data-copy-path]");
+    if (copyPathBtn) {
+      const fp = copyPathBtn.dataset.copyPath;
+      if (fp) void handleCopyPath(fp);
+      return;
+    }
+
     const fileBtn = target.closest<HTMLElement>("[data-open-file]");
     if (fileBtn) {
       const fp = fileBtn.dataset.openFile;
@@ -2048,35 +2550,67 @@ function mountShell(): void {
       return;
     }
     if (target.id === "sel-default-model") {
-      state.defaultModel = target.value;
-      void handleUpdateSettings({ default_model: target.value });
+      const nextModel = target.value;
+      const nextEffort = reconcileEffortForEfforts(
+        state.reasoningEffort,
+        getPolicyEfforts(nextModel, state.escalationModel),
+      );
+      const patch: { default_model: string; reasoning_effort?: ReasoningEffortSetting } = {
+        default_model: nextModel,
+      };
+      if (nextEffort !== state.reasoningEffort) {
+        patch.reasoning_effort = nextEffort;
+      }
+      void handleUpdateSettings(patch);
       return;
     }
     if (target.id === "sel-escalation-model") {
-      state.escalationModel = target.value;
-      void handleUpdateSettings({ escalation_model: target.value });
+      const nextModel = target.value;
+      const nextEffort = reconcileEffortForEfforts(
+        state.reasoningEffort,
+        getPolicyEfforts(state.defaultModel, nextModel),
+      );
+      const patch: { escalation_model: string; reasoning_effort?: ReasoningEffortSetting } = {
+        escalation_model: nextModel,
+      };
+      if (nextEffort !== state.reasoningEffort) {
+        patch.reasoning_effort = nextEffort;
+      }
+      void handleUpdateSettings(patch);
       return;
     }
     if (target.id === "sel-default-effort") {
-      const val = target.value as ReasoningEffortSetting;
-      state.reasoningEffort = val;
-      detailDirty = true;
-      render();
-      void handleUpdateSettings({ reasoning_effort: val });
+      void handleUpdateSettings({ reasoning_effort: target.value as ReasoningEffortSetting });
       return;
     }
     if (target.id === "chk-guardrail" && "checked" in target) {
-      state.quotaGuardrailEnabled = target.checked;
-      detailDirty = true;
-      render();
       void handleUpdateSettings({ quota_guardrail_enabled: target.checked });
       return;
     }
     if (target.id === "sel-guardrail-threshold") {
       const val = Number.parseInt(target.value, 10);
       if (Number.isFinite(val)) {
-        state.quotaGuardrailThresholdPct = val;
         void handleUpdateSettings({ quota_guardrail_threshold_pct: val });
+      }
+      return;
+    }
+    if (target.id === "chk-desktop-sqlite-sync" && "checked" in target) {
+      void handleUpdateSettings({ sync_codex_desktop_sqlite: target.checked });
+      return;
+    }
+    if (target.id === "sel-followup-model") {
+      state.followupModel = target.value;
+      const choices =
+        state.followupModel && state.followupModel !== "auto"
+          ? getSupportedEfforts(state.followupModel)
+          : getAutoModelEfforts();
+      state.followupEffort =
+        state.followupModel && state.followupModel !== "auto"
+          ? reconcileEffortForModel(state.followupEffort, state.followupModel)
+          : reconcileEffortForEfforts(state.followupEffort, choices);
+      const effortSel = document.getElementById("sel-followup-effort") as HTMLSelectElement | null;
+      if (effortSel) {
+        effortSel.innerHTML = renderEffortOptions(state.followupEffort, choices, true);
       }
       return;
     }
@@ -2130,9 +2664,10 @@ function mountShell(): void {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (state.newProjectOpen || state.newChatProject) {
+      if (state.newProjectOpen || state.newChatProject || state.worktreeDiffModal) {
         state.newProjectOpen = false;
         state.newChatProject = null;
+        closeWorktreeDiffModal();
         renderModalRoot();
         return;
       }
@@ -2155,6 +2690,7 @@ function mountShell(): void {
     ) {
       state.newProjectOpen = false;
       state.newChatProject = null;
+      closeWorktreeDiffModal();
       renderModalRoot();
       return;
     }
@@ -2188,6 +2724,20 @@ function mountShell(): void {
       state.newProjectCreateMissing = (target as HTMLInputElement).checked;
     } else if (target.id === "new-chat-mode-select") {
       state.newChatMode = target.value as IsolationMode;
+    } else if (target.id === "new-chat-model-select") {
+      state.newChatModel = target.value;
+      const choices =
+        state.newChatModel !== "auto"
+          ? getSupportedEfforts(state.newChatModel)
+          : getAutoModelEfforts();
+      state.newChatEffort =
+        state.newChatModel !== "auto"
+          ? reconcileEffortForModel(state.newChatEffort, state.newChatModel)
+          : reconcileEffortForEfforts(state.newChatEffort, choices);
+      const effortSel = document.getElementById("new-chat-effort-select") as HTMLSelectElement | null;
+      if (effortSel) {
+        effortSel.innerHTML = renderEffortOptions(state.newChatEffort, choices, false);
+      }
     } else if (target.id === "new-chat-effort-select") {
       state.newChatEffort = target.value as ReasoningEffortSetting;
     } else if (target.id === "new-chat-web-search") {
@@ -2320,8 +2870,12 @@ async function refreshProfileOverview(): Promise<void> {
 
 async function selectSession(sessionId: string): Promise<void> {
   if (!api) return;
+  if (state.worktreeDiffModal && state.worktreeDiffModal.sessionId !== sessionId && closeWorktreeDiffModal()) {
+    renderModalRoot();
+  }
   state.selectedSessionId = sessionId;
   state.showFilesDrawer = false;
+  state.followupModel = "auto";
   state.followupEffort = "auto";
   state.loadingDetail = true;
   state.detailMetaTs = "";
@@ -2380,10 +2934,13 @@ function applySessionsSnapshot(res: {
 
 async function refreshSessions(forceDetailPoll: boolean): Promise<void> {
   if (!api) return;
+  const startVersion = settingsVersion;
   try {
     const res = await api.listSessions(state.query, 100);
     const { prevRunningIds, newlyRunning } = applySessionsSnapshot(res);
-    applySettingsSnapshot(res);
+    if (settingsWritesInFlight === 0 && settingsVersion === startVersion) {
+      applySettingsSnapshot(res);
+    }
 
     // Auto-latch onto a running session when focus_running was requested
     // or when a brand-new running task starts while viewing the right aux pane.

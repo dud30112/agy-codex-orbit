@@ -101,6 +101,7 @@ def _round_to_synthetic_turn(rnd: DelegationRoundRecord, round_index: int) -> Tu
         changed_file_count=len(files),
         error_reason=rnd.error_summary,
         error_code=rnd.error_code,
+        full_output_path=rnd.full_output_path,
     )
 
 
@@ -229,6 +230,8 @@ def _apply_round_to_turn(turn: TurnDetail, rnd: DelegationRoundRecord) -> TurnDe
         "worktree_path": rnd.worktree_path,
         "error_code": rnd.error_code,
     }
+    if rnd.full_output_path:
+        updates["full_output_path"] = rnd.full_output_path
     if not turn.prompt and rnd.prompt:
         updates["prompt"] = rnd.prompt
     if not turn.model and rnd.model:

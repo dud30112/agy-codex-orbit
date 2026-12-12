@@ -35,6 +35,7 @@ from server.codex_desktop import (
     ensure_codex_project_and_bind,
     format_agy_title,
     query_codex_quota,
+    read_codex_model_catalog,
     set_codex_thread_name,
 )
 from server.codex_locator import CodexBinaryNotFoundError, locate_codex_binary
@@ -45,6 +46,7 @@ from server.models import DelegationRoundRecord, DelegationSessionRecord, Isolat
 from server.process_control import terminate_process_tree
 from server.routing_policy import (
     DEFAULT_ROUTING_MODE,
+    MODEL_INHERIT,
     ROUTING_MODE_LABELS,
     VALID_EFFORTS,
     VALID_REASONING_EFFORT_SETTINGS,
@@ -61,6 +63,7 @@ from server.routing_policy import (
 
 MAX_FINAL_SUMMARY_CHARS = 1800
 MAX_ERROR_CHARS = 600
+MAX_STORED_OUTPUTS = 200
 THREAD_WRITER_CONFLICT_MARKERS = ("already has an active writer", "thread-store conflict")
 THREAD_WRITER_BUSY_SUMMARY = (
     "Thread is currently open in Codex Desktop (active writer conflict). "
@@ -167,7 +170,7 @@ def build_codex_command(
             cmd.extend(["-c", 'sandbox_mode="workspace-write"'])
         if reasoning_effort:
             cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
-        if model:
+        if model and model.strip().lower() != MODEL_INHERIT:
             cmd.extend(["-m", model])
         if skip_git_check:
             cmd.append("--skip-git-repo-check")
@@ -188,7 +191,7 @@ def build_codex_command(
     ]
     if reasoning_effort:
         cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
-    if model:
+    if model and model.strip().lower() != MODEL_INHERIT:
         cmd.extend(["-m", model])
     if skip_git_check:
         cmd.append("--skip-git-repo-check")
@@ -297,6 +300,101 @@ def _remaining_5h(quota: dict[str, Any]) -> float | None:
     return None
 
 
+def _catalog_efforts(catalog: list[dict[str, Any]] | None = None) -> list[str]:
+    items = catalog if catalog is not None else read_codex_model_catalog()
+    efforts: list[str] = []
+    seen: set[str] = set()
+    for entry in items:
+        for eff in entry.get("efforts") or ():
+            if isinstance(eff, str):
+                low = eff.strip().lower()
+                if low and low not in seen:
+                    seen.add(low)
+                    efforts.append(low)
+    return efforts
+
+
+def _normalize_cli_model(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    if cleaned.lower() == MODEL_INHERIT:
+        return MODEL_INHERIT
+    return cleaned
+
+
+def _reconcile_effort_for_model(
+    model: str | None,
+    effort: str | None,
+    catalog: list[dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Ensure selected effort is supported by `model` when the model appears in `catalog`."""
+    if not effort or not model or model.lower() == MODEL_INHERIT:
+        return effort, None
+    entry = next((m for m in catalog if m.get("slug") == model), None)
+    if entry is None:
+        return effort, None
+    supported = [
+        str(e).strip().lower()
+        for e in (entry.get("efforts") or ())
+        if isinstance(e, str) and e.strip()
+    ]
+    if not supported or effort.lower() in supported:
+        return effort, None
+    default_eff = entry.get("default_effort")
+    fallback = (
+        default_eff.strip().lower()
+        if isinstance(default_eff, str) and default_eff.strip().lower() in supported
+        else ("high" if "high" in supported else supported[-1])
+    )
+    note = (
+        f"Model '{model}' does not support reasoning_effort '{effort}'; "
+        f"adjusted to '{fallback}'."
+    )
+    return fallback, note
+
+
+def _safe_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _prune_old_files(directory: Path, *, max_keep: int) -> None:
+    try:
+        files = [p for p in directory.iterdir() if p.is_file() and not p.name.startswith(".")]
+    except OSError:
+        return
+    if len(files) <= max_keep:
+        return
+    files.sort(key=_safe_mtime_ns, reverse=True)
+    for stale in files[max_keep:]:
+        with suppress(OSError):
+            stale.unlink(missing_ok=True)
+
+
+def _write_full_output(outputs_dir: Path, run_id: str, text: str) -> str | None:
+    safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in run_id) or "output"
+    try:
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        out_path = outputs_dir / f"{safe_id}.md"
+        tmp_path = outputs_dir / f".{safe_id}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_path.write_text(text + "\n", encoding="utf-8")
+            os.replace(tmp_path, out_path)
+        finally:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+    except OSError:
+        return None
+    with suppress(OSError):
+        _prune_old_files(outputs_dir, max_keep=MAX_STORED_OUTPUTS)
+    return str(out_path)
+
+
 def _resolve_settings_route(
     settings: OrbitSettings,
     routing_mode: RoutingMode,
@@ -304,6 +402,7 @@ def _resolve_settings_route(
     isolation_mode: str,
     quota_remaining_5h: float | None = None,
     reasoning_effort_override: str | None = None,
+    extra_efforts: list[str] | None = None,
 ) -> RouteDecision:
     return resolve_route(
         routing_mode=routing_mode,
@@ -315,14 +414,22 @@ def _resolve_settings_route(
         quota_guardrail_enabled=settings.quota_guardrail_enabled,
         quota_guardrail_threshold_pct=settings.quota_guardrail_threshold_pct,
         reasoning_effort_override=reasoning_effort_override or settings.reasoning_effort,
+        extra_efforts=extra_efforts,
     )
 
 
-def _plan_route(args: argparse.Namespace, settings: OrbitSettings, store: DelegationStore) -> dict[str, Any]:
+def _plan_route(
+    args: argparse.Namespace,
+    settings: OrbitSettings,
+    store: DelegationStore,
+    extra_efforts: list[str] | None = None,
+) -> dict[str, Any]:
     active_mode: RoutingMode = args.routing_mode or settings.routing_mode
     tier: TaskTier = args.task_tier or "standard"
     remaining = args.quota_remaining_5h
-    decision = _resolve_settings_route(settings, active_mode, tier, args.mode, remaining, args.reasoning_effort)
+    decision = _resolve_settings_route(
+        settings, active_mode, tier, args.mode, remaining, args.reasoning_effort, extra_efforts=extra_efforts,
+    )
     quota = None
     if remaining is None and (
         decision.requires_confirmation
@@ -333,7 +440,9 @@ def _plan_route(args: argparse.Namespace, settings: OrbitSettings, store: Delega
         )
         remaining = _remaining_5h(quota)
         if remaining is not None:
-            decision = _resolve_settings_route(settings, active_mode, tier, args.mode, remaining, args.reasoning_effort)
+            decision = _resolve_settings_route(
+                settings, active_mode, tier, args.mode, remaining, args.reasoning_effort, extra_efforts=extra_efforts,
+            )
     elif decision.guardrail_triggered:
         quota = {
             "codex": {
@@ -358,18 +467,28 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return (1 if result["errors"] else 0), result
 
     store = DelegationStore(data_dir=args.data_dir)
+    catalog = read_codex_model_catalog()
+    catalog_efforts = _catalog_efforts(catalog)
     new_settings = {
         "default_model": args.set_default_model,
         "escalation_model": args.set_escalation_model,
         "reasoning_effort": args.set_reasoning_effort,
         "quota_guardrail_enabled": None if args.set_quota_guardrail is None else args.set_quota_guardrail == "on",
         "quota_guardrail_threshold_pct": args.set_quota_threshold,
+        "sync_codex_desktop_sqlite": (
+            None if args.set_desktop_sqlite_sync is None else args.set_desktop_sqlite_sync == "on"
+        ),
     }
     updates = {key: value for key, value in new_settings.items() if value is not None}
     if updates or args.set_routing_mode is not None:
-        settings = save_settings(store.data_dir, routing_mode=args.set_routing_mode, **updates)
+        settings = save_settings(
+            store.data_dir,
+            routing_mode=args.set_routing_mode,
+            extra_efforts=catalog_efforts,
+            **updates,
+        )
     else:
-        settings = load_settings(store.data_dir)
+        settings = load_settings(store.data_dir, extra_efforts=catalog_efforts)
 
     if args.get_settings or updates:
         return 0, settings.to_dict()
@@ -379,7 +498,7 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return 0, {"routing_mode": active, "routing_mode_label": ROUTING_MODE_LABELS[active]}
 
     if args.plan_route:
-        return 0, _plan_route(args, settings, store)
+        return 0, _plan_route(args, settings, store, extra_efforts=catalog_efforts)
 
     if args.check_quota:
         quota = query_codex_quota(codex_bin=args.codex_bin)
@@ -401,14 +520,17 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     routing_mode: RoutingMode = args.routing_mode or settings.routing_mode
     task_tier: TaskTier = args.task_tier or "standard"
     route = _resolve_settings_route(
-        settings, routing_mode, task_tier, isolation_mode, reasoning_effort_override=args.reasoning_effort,
+        settings, routing_mode, task_tier, isolation_mode,
+        reasoning_effort_override=args.reasoning_effort, extra_efforts=catalog_efforts,
     )
-    if args.confirm_if_needed and not args.dry_run and args.model is None and route.requires_confirmation:
+    cli_model = _normalize_cli_model(args.model)
+    if args.confirm_if_needed and not args.dry_run and cli_model is None and route.requires_confirmation:
         quota = query_codex_quota(
             codex_bin=args.codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=60.0,
         )
         route = _resolve_settings_route(
-            settings, routing_mode, task_tier, isolation_mode, _remaining_5h(quota), args.reasoning_effort,
+            settings, routing_mode, task_tier, isolation_mode, _remaining_5h(quota),
+            args.reasoning_effort, extra_efforts=catalog_efforts,
         )
         return 0, {"status": "needs_confirmation", **route.to_dict(), "quota": quota}
 
@@ -416,7 +538,10 @@ def run_delegation(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         store.update_round(reserved_round.run_id, pid=os.getpid())
 
     try:
-        code, summary = _execute_delegation(args, settings, store, existing_rec, reserved_round, isolation_mode, route)
+        code, summary = _execute_delegation(
+            args, settings, store, existing_rec, reserved_round, isolation_mode, route,
+            catalog=catalog, catalog_efforts=catalog_efforts,
+        )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         if reserved_round is None:
             raise
@@ -437,6 +562,9 @@ def _execute_delegation(
     reserved_round: DelegationRoundRecord | None,
     isolation_mode: IsolationMode,
     route: RouteDecision,
+    *,
+    catalog: list[dict[str, Any]] | None = None,
+    catalog_efforts: list[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     prompt = _read_prompt(args)
     if not prompt:
@@ -466,9 +594,13 @@ def _execute_delegation(
     except CodexBinaryNotFoundError as exc:
         return 2, {"status": "failed", "error": str(exc)}
 
+    eff_catalog = catalog if catalog is not None else read_codex_model_catalog()
+    eff_catalog_efforts = catalog_efforts if catalog_efforts is not None else _catalog_efforts(eff_catalog)
+    cli_model = _normalize_cli_model(args.model)
+
     if (
         not args.dry_run
-        and args.model is None
+        and cli_model is None
         and route.routing_mode == "silent_best"
         and settings.quota_guardrail_enabled
     ):
@@ -476,10 +608,11 @@ def _execute_delegation(
             codex_bin=codex_bin, data_dir=store.data_dir, use_cache=True, max_age_seconds=60.0,
         )
         route = _resolve_settings_route(
-            settings, route.routing_mode, route.task_tier, isolation_mode, _remaining_5h(quota), args.reasoning_effort,
+            settings, route.routing_mode, route.task_tier, isolation_mode,
+            _remaining_5h(quota), args.reasoning_effort, extra_efforts=eff_catalog_efforts,
         )
-    model = args.model or route.model
-    reasoning_effort = route.reasoning_effort
+    model = cli_model or route.model
+    reasoning_effort, effort_warning = _reconcile_effort_for_model(model, route.reasoning_effort, eff_catalog)
 
     run_id = reserved_round.run_id if reserved_round else f"run-{uuid.uuid4().hex[:10]}"
     worktree_path: Path | None = None
@@ -632,11 +765,13 @@ def _execute_delegation(
     line_queue: queue.Queue[str | None] = queue.Queue()
     early_sync_lock = threading.Lock()
     early_sync_started = False
+    early_sync_thread: threading.Thread | None = None
     early_title_info: dict[str, Any] | None = None
     early_project_info: dict[str, Any] | None = None
+    early_sync_error: str | None = None
 
     def _trigger_early_desktop_sync(bound_session_id: str) -> None:
-        nonlocal early_sync_started
+        nonlocal early_sync_started, early_sync_thread
         if args.no_desktop_project_sync or not bound_session_id:
             return
         with early_sync_lock:
@@ -645,16 +780,9 @@ def _execute_delegation(
             early_sync_started = True
 
         def _worker() -> None:
-            nonlocal early_title_info, early_project_info
+            nonlocal early_title_info, early_project_info, early_sync_error
             try:
-                t_info: dict[str, Any] | None = None
-                if round_rec.round_index == 1 or args.title:
-                    t_info = set_codex_thread_name(
-                        bound_session_id,
-                        agy_title,
-                        codex_bin=codex_bin,
-                        use_rpc=not args.codex_bin,
-                    )
+                want_title = agy_title if (round_rec.round_index == 1 or args.title) else None
                 p_info = ensure_codex_project_and_bind(
                     workspace_dir,
                     bound_session_id,
@@ -662,14 +790,20 @@ def _execute_delegation(
                     allow_create=True,
                     use_rpc=not args.codex_bin,
                     promote_source=False,
+                    sync_sqlite=settings.sync_codex_desktop_sqlite,
+                    thread_title=want_title,
                 )
+                t_info = p_info.get("title_sync") if isinstance(p_info, dict) else None
                 with early_sync_lock:
                     early_title_info = t_info
                     early_project_info = p_info
-            except Exception:
-                pass
+            except Exception as exc:
+                with early_sync_lock:
+                    early_sync_error = f"Early desktop sync failed: {exc}"
 
-        threading.Thread(target=_worker, name="codex-desktop-early-sync", daemon=True).start()
+        worker_thread = threading.Thread(target=_worker, name="codex-desktop-early-sync", daemon=True)
+        early_sync_thread = worker_thread
+        worker_thread.start()
 
     def _read_stdout_lines() -> None:
         try:
@@ -817,23 +951,31 @@ def _execute_delegation(
     except OSError:
         pass
 
-    # Sync `agy:` thread title and Codex Desktop project binding once session_id is known.
-    # Reuses early sync if already completed, and performs idempotent final confirmation so
-    # threads created mid-run are guaranteed bound even if SQLite hadn't flushed at thread.started.
+    # Wait briefly for any in-flight early sync thread so final sync never races on SQLite/JSON files.
+    early_sync_still_alive = False
+    if early_sync_thread is not None and early_sync_thread.is_alive():
+        early_sync_thread.join(timeout=5.0)
+        early_sync_still_alive = early_sync_thread.is_alive()
     with early_sync_lock:
         codex_project_info: dict[str, Any] | None = early_project_info
         title_sync_info: dict[str, Any] | None = early_title_info
+        early_err = early_sync_error
+    if early_err:
+        warning_note = f"{warning_note} {early_err}".strip() if warning_note else early_err
+    if effort_warning:
+        warning_note = f"{warning_note} {effort_warning}".strip() if warning_note else effort_warning
     bound_sid = state["session_id"]
     if bound_sid and not args.no_desktop_project_sync:
-        if (round_rec.round_index == 1 or args.title) and not (title_sync_info and title_sync_info.get("via_rpc")):
-            title_sync_info = set_codex_thread_name(
-                bound_sid,
-                agy_title,
-                codex_bin=codex_bin,
-                use_rpc=not args.codex_bin,
-            )
-        # Always run idempotent final sync after Codex exits so the closed rollout's
-        # `session_meta.source` is promoted safely for Codex Desktop visibility.
+        need_title = (round_rec.round_index == 1 or args.title) and not (
+            title_sync_info and title_sync_info.get("via_rpc")
+        )
+        final_sync_sqlite = settings.sync_codex_desktop_sqlite
+        if early_sync_still_alive and final_sync_sqlite:
+            final_sync_sqlite = False
+            sync_skip_note = "Skipped final SQLite desktop sync because early desktop sync was still in progress."
+            warning_note = f"{warning_note} {sync_skip_note}".strip() if warning_note else sync_skip_note
+        # Run a single batched final sync after Codex exits so title + project binding share
+        # one `codex app-server` session, and optional SQLite/rollout promotion runs safely.
         codex_project_info = ensure_codex_project_and_bind(
             workspace_dir,
             bound_sid,
@@ -841,7 +983,11 @@ def _execute_delegation(
             allow_create=True,
             use_rpc=not args.codex_bin,
             promote_source=True,
+            sync_sqlite=final_sync_sqlite,
+            thread_title=agy_title if need_title else None,
         )
+        if need_title and isinstance(codex_project_info, dict) and codex_project_info.get("title_sync"):
+            title_sync_info = codex_project_info["title_sync"]
 
     changed_files_set: set[str] = set(state["changed_files"])
     if isolation_mode != "read-only":
@@ -868,7 +1014,12 @@ def _execute_delegation(
         else:
             error_summary = _clip(state["error"] or stderr_text, MAX_ERROR_CHARS) or f"Codex exited with code {exit_code}."
 
-    clipped_final = _clip(final_msg, MAX_FINAL_SUMMARY_CHARS)
+    max_summary_chars = max(200, int(getattr(args, "max_summary_chars", MAX_FINAL_SUMMARY_CHARS)))
+    cleaned_final = final_msg.strip()
+    summary_truncated = len(cleaned_final) > max_summary_chars
+    clipped_final = _clip(final_msg, max_summary_chars)
+
+    full_output_path = _write_full_output(store.outputs_dir, run_id, cleaned_final) if cleaned_final else None
 
     store.update_round(
         run_id,
@@ -880,6 +1031,7 @@ def _execute_delegation(
         final_message=clipped_final,
         error_summary=error_summary,
         error_code=error_code,
+        full_output_path=full_output_path,
         ended=True,
     )
 
@@ -906,6 +1058,8 @@ def _execute_delegation(
         "codex_project": codex_project_info,
         "title_sync": title_sync_info,
         "final_summary": clipped_final,
+        "summary_truncated": summary_truncated,
+        "full_output_path": full_output_path,
         "warning": warning_note,
         "error": error_summary,
     }
@@ -927,9 +1081,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-id", help="Use an already registered pending delegation round")
     parser.add_argument("--source-model", default="Gemini", help="Label of delegating model shown in Codex Orbit")
     parser.add_argument("--model", default=None, help="Override the model selected by the routing policy")
+    extra_efforts = _catalog_efforts()
+    allowed_efforts = tuple(dict.fromkeys([*VALID_EFFORTS, *extra_efforts]))
+    allowed_effort_settings = tuple(dict.fromkeys([*VALID_REASONING_EFFORT_SETTINGS, *extra_efforts]))
     parser.add_argument(
         "--reasoning-effort",
-        choices=VALID_EFFORTS,
+        type=lambda value: value.strip().lower(),
+        choices=allowed_efforts,
         default=None,
         help="Override the saved or policy-selected reasoning effort for this invocation",
     )
@@ -972,11 +1130,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--set-reasoning-effort",
         type=lambda value: value.strip().lower() or "auto",
-        choices=VALID_REASONING_EFFORT_SETTINGS,
+        choices=allowed_effort_settings,
         help="Persist reasoning effort (empty or auto restores policy selection)",
     )
     parser.add_argument("--set-quota-guardrail", choices=("on", "off"), help="Enable or disable the quota guardrail")
     parser.add_argument("--set-quota-threshold", type=int, help="Set the quota guardrail threshold percent (5 to 50)")
+    parser.add_argument(
+        "--set-desktop-sqlite-sync",
+        choices=("on", "off"),
+        help="Enable or disable direct Codex Desktop SQLite and rollout header sync",
+    )
+    parser.add_argument(
+        "--max-summary-chars",
+        type=int,
+        default=MAX_FINAL_SUMMARY_CHARS,
+        help=f"Maximum characters in JSON final_summary (default: {MAX_FINAL_SUMMARY_CHARS}; full output is always saved to file)",
+    )
     parser.add_argument("--quota-remaining-5h", type=float, help="Override remaining quota percent for --plan-route")
     parser.add_argument("--doctor", action="store_true", help="Check the Orbit installation and Codex runtime")
     parser.add_argument("--prune-worktrees", action="store_true", help="Remove idle Orbit worktrees")

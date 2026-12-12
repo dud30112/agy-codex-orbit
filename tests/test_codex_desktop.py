@@ -341,3 +341,207 @@ def test_quota_query_keeps_live_result_when_cache_write_fails(tmp_path: Path, mo
     assert quota["codex"]["source"] == "app_server"
     assert read_cached_codex_quota(data_dir=data_dir) == (previous, True)
     assert list(data_dir.iterdir()) == [data_dir / "quota_cache.json"]
+
+
+def test_desktop_sync_batches_rpcs_into_single_session_and_respects_sync_sqlite_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_home = _init_fake_codex_home(tmp_path)
+    workspace = tmp_path / "batched-proj"
+    workspace.mkdir()
+    stub = tmp_path / "app_server_stub.py"
+    stub.write_text(
+        f"""
+import json, os, sys
+
+assert os.environ.get("CODEX_HOME") == {str(codex_home)!r}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method == "thread/name/set":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "project/list":
+        print(json.dumps({{"id": mid, "result": {{"projects": []}}}}), flush=True)
+    elif method == "project/create":
+        print(json.dumps({{"id": mid, "result": {{"project": {{"id": "rpc-proj-1"}}}}}}), flush=True)
+    elif method == "thread/metadata/update":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "threadSection/list":
+        print(json.dumps({{"id": mid, "result": {{"sections": []}}}}), flush=True)
+    elif method == "threadSection/create":
+        print(json.dumps({{"id": mid, "result": {{"section": {{"id": "sec-1"}}}}}}), flush=True)
+    elif method == "thread/section/move":
+        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    spawn_count = 0
+    real_popen = codex_desktop.subprocess.Popen
+
+    def counting_popen(cmd, **kwargs):
+        nonlocal spawn_count
+        if len(cmd) >= 2 and cmd[1] == "app-server":
+            spawn_count += 1
+            return real_popen([sys.executable, "-u", str(stub)], **kwargs)
+        return real_popen(cmd, **kwargs)
+
+    monkeypatch.setattr(codex_desktop.subprocess, "Popen", counting_popen)
+
+    res = ensure_codex_project_and_bind(
+        workspace,
+        "sess-1",
+        codex_bin=sys.executable,
+        codex_home=codex_home,
+        use_rpc=True,
+        sync_sqlite=False,
+        thread_title="批处理测试",
+    )
+    assert spawn_count == 1
+    assert res["via_rpc"] is True
+    assert res["project_id"] == "rpc-proj-1"
+    assert res["section_id"] == "sec-1"
+    assert res["sqlite_synced"] is False
+    assert res["title_sync"]["via_rpc"] is True
+    # Verify SQLite and rollout were NOT mutated when sync_sqlite=False
+    conn = sqlite3.connect(str(codex_home / "state_5.sqlite"))
+    assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
+    assert conn.execute("SELECT source FROM threads WHERE id = 'sess-1'").fetchone()[0] == "exec"
+    conn.close()
+    first_line = json.loads((codex_home / "sessions" / "rollout-sess-1.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert first_line["payload"]["source"] == "exec"
+
+
+def test_app_server_mid_session_eof_fails_fast_and_bound_reflects_rpc_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    codex_home = _init_fake_codex_home(tmp_path)
+    workspace = tmp_path / "eof-proj"
+    workspace.mkdir()
+    crash_stub = tmp_path / "crash_stub.py"
+    crash_stub.write_text(
+        """
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method == "thread/name/set":
+        sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    real_popen = codex_desktop.subprocess.Popen
+    monkeypatch.setattr(
+        codex_desktop.subprocess,
+        "Popen",
+        lambda cmd, **kwargs: (
+            real_popen([sys.executable, "-u", str(crash_stub)], **kwargs)
+            if len(cmd) >= 2 and cmd[1] == "app-server"
+            else real_popen(cmd, **kwargs)
+        ),
+    )
+
+    t0 = time.monotonic()
+    res = ensure_codex_project_and_bind(
+        workspace,
+        "sess-1",
+        codex_bin=sys.executable,
+        codex_home=codex_home,
+        use_rpc=True,
+        sync_sqlite=False,
+        thread_title="崩盘测试",
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0
+    assert res["bound"] is False
+    assert res["warnings"]
+    assert res["title_sync"]["via_rpc"] is False
+
+    # Missing binary falls back to writing session_index.jsonl title and records a warning.
+    missing_res = ensure_codex_project_and_bind(
+        workspace,
+        "sess-2",
+        codex_bin=tmp_path / "missing-codex.exe",
+        codex_home=codex_home,
+        use_rpc=True,
+        sync_sqlite=False,
+        thread_title="无二进制降级",
+    )
+    assert missing_res["bound"] is False
+    assert missing_res["title_sync"]["title"] == "agy: 无二进制降级"
+    assert missing_res["warnings"]
+    assert "无二进制降级" in (codex_home / "session_index.jsonl").read_text(encoding="utf-8")
+
+
+def test_ensure_project_and_bind_reports_unbound_when_rpc_and_local_bind_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_home = _init_fake_codex_home(tmp_path)
+    workspace = tmp_path / "partial-fail-proj"
+    workspace.mkdir()
+
+    class DummySession:
+        broken_reason = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def call(self, *args, **kwargs):
+            return {}
+
+    monkeypatch.setattr(codex_desktop, "_AppServerSession", DummySession)
+    # RPC returns a project_id (project exists) but rpc_bound is False; all local SQLite/JSON writes fail with warnings.
+    monkeypatch.setattr(
+        codex_desktop,
+        "_ensure_project_via_rpc",
+        lambda *args, **kwargs: ("pid-rpc-only", False, False, "thread/add failed"),
+    )
+    monkeypatch.setattr(
+        codex_desktop,
+        "_ensure_thread_section_via_rpc",
+        lambda *args, **kwargs: (None, False, None),
+    )
+    monkeypatch.setattr(
+        codex_desktop,
+        "_ensure_sqlite_project",
+        lambda *args, **kwargs: (None, False, "sqlite locked"),
+    )
+    monkeypatch.setattr(
+        codex_desktop,
+        "_ensure_global_state_sqlite_project",
+        lambda *args, **kwargs: (None, False, "global sqlite locked"),
+    )
+    monkeypatch.setattr(
+        codex_desktop,
+        "_ensure_global_state_project",
+        lambda *args, **kwargs: (None, False, "json permission denied"),
+    )
+
+    res = ensure_codex_project_and_bind(
+        workspace,
+        "sess-partial-fail",
+        codex_bin=sys.executable,
+        codex_home=codex_home,
+        use_rpc=True,
+        sync_sqlite=True,
+    )
+    assert res["project_id"] == "pid-rpc-only"
+    assert res["bound"] is False
+    assert len(res["warnings"]) >= 4

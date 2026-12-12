@@ -15,12 +15,14 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from server.codex_locator import CodexBinaryNotFoundError, locate_codex_binary
 from server.delegation_store import _atomic_write_json, resolve_data_dir
+from server.process_control import terminate_process_tree
 from server.session_store import default_codex_home
 
 TITLE_PREFIX = "agy: "
@@ -115,6 +117,157 @@ def _format_reset_time(epoch_sec: int | float | None) -> tuple[str | None, str |
         return None, None
 
 
+class _AppServerSession:
+    """Short-lived `codex app-server --stdio` session supporting multiple sequential RPC calls."""
+
+    def __init__(
+        self,
+        codex_bin: Path,
+        *,
+        timeout: float = 10.0,
+        codex_home: Path | None = None,
+    ) -> None:
+        self._codex_bin = codex_bin
+        self._timeout = timeout
+        self._codex_home = codex_home
+        self._proc: subprocess.Popen[str] | None = None
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._deadline = 0.0
+        self._next_id = 2
+        self._eof = False
+        self._broken_reason: str | None = None
+
+    @property
+    def broken_reason(self) -> str | None:
+        return self._broken_reason
+
+    def __enter__(self) -> _AppServerSession:
+        self._proc = subprocess.Popen(
+            [str(self._codex_bin), "app-server", "--stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+            env={**os.environ, "CODEX_HOME": str(self._codex_home)} if self._codex_home is not None else None,
+        )
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        stdout = self._proc.stdout
+
+        def _read_stdout() -> None:
+            try:
+                for line in stdout:
+                    self._lines.put(line)
+            except OSError:
+                pass
+            finally:
+                stdout.close()
+                self._lines.put(None)
+
+        # Reading on a worker lets the RPC deadline apply even if the child never returns a line.
+        threading.Thread(target=_read_stdout, daemon=True).start()
+        self._deadline = time.monotonic() + self._timeout
+
+        try:
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "codex-orbit", "version": "0.1.0"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                }
+            )
+            init_resp = self._recv_id(1)
+            if "error" in init_resp:
+                raise RuntimeError(f"app-server initialize failed: {init_resp['error']}")
+            self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            if proc.poll() is None:
+                try:
+                    # Give `codex app-server --stdio` a brief window to exit cleanly on stdin EOF.
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    terminate_process_tree(proc.pid, wait_seconds=1.5)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+        except OSError:
+            pass
+
+    def _send(self, obj: dict[str, Any]) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        try:
+            self._proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self._broken_reason = f"Codex app-server write failed: {exc}"
+            raise RuntimeError(self._broken_reason) from exc
+
+    def _recv_id(self, target_id: int) -> dict[str, Any]:
+        if self._broken_reason is not None:
+            raise RuntimeError(self._broken_reason)
+        if self._eof:
+            self._broken_reason = "Codex app-server closed its output before responding."
+            raise RuntimeError(self._broken_reason)
+        while time.monotonic() < self._deadline:
+            try:
+                line = self._lines.get(timeout=max(0.0, self._deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if line is None:
+                self._eof = True
+                self._broken_reason = "Codex app-server closed its output before responding."
+                raise RuntimeError(self._broken_reason)
+            try:
+                msg = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(msg, dict) and msg.get("id") == target_id:
+                return msg
+        self._broken_reason = f"Timed out waiting for codex app-server response id={target_id}"
+        raise TimeoutError(self._broken_reason)
+
+    def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self._broken_reason is not None:
+            raise RuntimeError(self._broken_reason)
+        req_id = self._next_id
+        self._next_id += 1
+        self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        resp = self._recv_id(req_id)
+        if "error" in resp:
+            raise RuntimeError(f"app-server {method} failed: {resp['error']}")
+        result = resp.get("result")
+        return result if isinstance(result, dict) else {"value": result}
+
+
 def _call_app_server_batch(
     codex_bin: Path,
     calls: list[tuple[str, dict[str, Any]]],
@@ -123,96 +276,8 @@ def _call_app_server_batch(
     codex_home: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Execute one or more JSON-RPC requests on a single short-lived `codex app-server --stdio`."""
-    proc = subprocess.Popen(
-        [str(codex_bin), "app-server", "--stdio"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
-        env={**os.environ, "CODEX_HOME": str(codex_home)} if codex_home is not None else None,
-    )
-    stdin, stdout = proc.stdin, proc.stdout
-    assert stdin is not None and stdout is not None
-    lines: queue.Queue[str | None] = queue.Queue()
-
-    def _read_stdout() -> None:
-        try:
-            for line in stdout:
-                lines.put(line)
-        except OSError:
-            pass
-        finally:
-            stdout.close()
-            lines.put(None)
-
-    # Reading on a worker lets the RPC deadline apply even if the child never returns a line.
-    threading.Thread(target=_read_stdout, daemon=True).start()
-
-    def _send(obj: dict[str, Any]) -> None:
-        stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        stdin.flush()
-
-    def _recv_id(target_id: int, deadline: float) -> dict[str, Any]:
-        while time.monotonic() < deadline:
-            try:
-                line = lines.get(timeout=max(0.0, deadline - time.monotonic()))
-            except queue.Empty:
-                break
-            if line is None:
-                raise RuntimeError("Codex app-server closed its output before responding.")
-            try:
-                msg = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(msg, dict) and msg.get("id") == target_id:
-                return msg
-        raise TimeoutError(f"Timed out waiting for codex app-server response id={target_id}")
-
-    deadline = time.monotonic() + timeout
-    try:
-        _send(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "clientInfo": {"name": "codex-orbit", "version": "0.1.0"},
-                    "capabilities": {"experimentalApi": True},
-                },
-            }
-        )
-        init_resp = _recv_id(1, deadline)
-        if "error" in init_resp:
-            raise RuntimeError(f"app-server initialize failed: {init_resp['error']}")
-
-        _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-        results: list[dict[str, Any]] = []
-        req_id = 2
-        for method, params in calls:
-            _send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-            resp = _recv_id(req_id, deadline)
-            if "error" in resp:
-                raise RuntimeError(f"app-server {method} failed: {resp['error']}")
-            result = resp.get("result")
-            results.append(result if isinstance(result, dict) else {"value": result})
-            req_id += 1
-        return results
-    finally:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        finally:
-            try:
-                stdin.close()
-            except OSError:
-                pass
+    with _AppServerSession(codex_bin, timeout=timeout, codex_home=codex_home) as session:
+        return [session.call(method, params) for method, params in calls]
 
 
 def _call_app_server_rpc(
@@ -453,6 +518,8 @@ def set_codex_thread_name(
     codex_bin: Path | str | None = None,
     codex_home: Path | None = None,
     use_rpc: bool = True,
+    sync_sqlite: bool = True,
+    rpc_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Set the Codex thread display name to `agy: <title>` via official `thread/name/set`."""
     home = codex_home or default_codex_home()
@@ -462,22 +529,26 @@ def set_codex_thread_name(
 
     if use_rpc:
         try:
-            binary = locate_codex_binary(codex_bin)
-            _call_app_server_rpc(
-                binary,
-                "thread/name/set",
-                {"threadId": session_id, "name": title},
-                timeout=8.0,
-            )
+            if rpc_call is not None:
+                rpc_call("thread/name/set", {"threadId": session_id, "name": title})
+            else:
+                binary = locate_codex_binary(codex_bin)
+                _call_app_server_rpc(
+                    binary,
+                    "thread/name/set",
+                    {"threadId": session_id, "name": title},
+                    timeout=8.0,
+                    codex_home=home if codex_home is not None else None,
+                )
             rpc_ok = True
         except (CodexBinaryNotFoundError, OSError, TimeoutError, RuntimeError) as exc:
             rpc_error = str(exc)
 
     if not rpc_ok:
-        # Safe fallback: append to session_index.jsonl and update threads.name if present.
+        # Safe fallback: append to session_index.jsonl and optionally update threads.name if SQLite sync is enabled.
         _upsert_session_index_title(home, session_id, title)
         db_path = home / "state_5.sqlite"
-        if db_path.is_file():
+        if sync_sqlite and db_path.is_file():
             try:
                 conn = sqlite3.connect(str(db_path), timeout=3.0)
                 cur = conn.cursor()
@@ -791,13 +862,15 @@ def _ensure_thread_section_via_rpc(
     session_id: str | None,
     *,
     allow_create: bool,
+    rpc_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[str | None, bool, str | None]:
     """Ensure a Codex Desktop sidebar section (`threadSection`) exists and move `session_id` into it."""
     target_low = section_name.strip().lower()
     if not target_low:
         return None, False, None
+    invoke = rpc_call or (lambda method, params: _call_app_server_rpc(codex_bin, method, params, timeout=8.0))
     try:
-        listed = _call_app_server_rpc(codex_bin, "threadSection/list", {}, timeout=8.0)
+        listed = invoke("threadSection/list", {})
         raw_sections = listed.get("data") or listed.get("sections") or []
         matched_sid: str | None = None
         if isinstance(raw_sections, list):
@@ -811,30 +884,21 @@ def _ensure_thread_section_via_rpc(
 
         created = False
         if not matched_sid and allow_create:
-            created_res = _call_app_server_rpc(
-                codex_bin,
-                "threadSection/create",
-                {"name": section_name},
-                timeout=8.0,
-            )
+            created_res = invoke("threadSection/create", {"name": section_name})
             sec_obj = created_res.get("section") if isinstance(created_res.get("section"), dict) else created_res
             sid_val = sec_obj.get("id") if isinstance(sec_obj, dict) else None
             if isinstance(sid_val, str) and sid_val:
                 matched_sid = sid_val
                 created = True
 
+        move_warn: str | None = None
         if matched_sid and session_id:
             try:
-                _call_app_server_rpc(
-                    codex_bin,
-                    "thread/section/move",
-                    {"threadId": session_id, "sectionId": matched_sid},
-                    timeout=8.0,
-                )
-            except (OSError, TimeoutError, RuntimeError):
-                pass
+                invoke("thread/section/move", {"threadId": session_id, "sectionId": matched_sid})
+            except (OSError, TimeoutError, RuntimeError) as exc:
+                move_warn = f"thread/section/move degraded: {exc}"
 
-        return matched_sid, created, None
+        return matched_sid, created, move_warn
     except (OSError, TimeoutError, RuntimeError) as exc:
         return None, False, f"threadSection RPC degraded: {exc}"
 
@@ -931,14 +995,16 @@ def _ensure_project_via_rpc(
     session_id: str | None,
     *,
     allow_create: bool,
+    rpc_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[str | None, bool, bool, str | None]:
     """Use official `codex app-server` project RPCs (`project/list`, `project/create`, `thread/metadata/update`).
 
     Returns `(project_id, created, bound, warning)`.
     """
     norm_key = _path_key(norm_path)
+    invoke = rpc_call or (lambda method, params: _call_app_server_rpc(codex_bin, method, params, timeout=8.0))
     try:
-        listed = _call_app_server_rpc(codex_bin, "project/list", {}, timeout=8.0)
+        listed = invoke("project/list", {})
         raw_projects = listed.get("data") or listed.get("projects") or []
         matched_pid: str | None = None
         if isinstance(raw_projects, list):
@@ -958,15 +1024,13 @@ def _ensure_project_via_rpc(
         created = False
         if not matched_pid and allow_create:
             idem = f"agy-orbit:{norm_key}"
-            created_res = _call_app_server_rpc(
-                codex_bin,
+            created_res = invoke(
                 "project/create",
                 {
                     "idempotencyKey": idem,
                     "name": project_name,
                     "roots": [{"path": norm_path}],
                 },
-                timeout=8.0,
             )
             proj_obj = created_res.get("project") if isinstance(created_res.get("project"), dict) else created_res
             pid_val = proj_obj.get("id") if isinstance(proj_obj, dict) else None
@@ -975,19 +1039,16 @@ def _ensure_project_via_rpc(
                 created = True
 
         bound = False
+        bind_warn: str | None = None
         if matched_pid and session_id:
             try:
-                _call_app_server_rpc(
-                    codex_bin,
-                    "thread/metadata/update",
-                    {"threadId": session_id, "projectId": matched_pid},
-                    timeout=8.0,
-                )
+                invoke("thread/metadata/update", {"threadId": session_id, "projectId": matched_pid})
                 bound = True
-            except (OSError, TimeoutError, RuntimeError):
+            except (OSError, TimeoutError, RuntimeError) as exc:
                 bound = False
+                bind_warn = f"thread/metadata/update degraded: {exc}"
 
-        return matched_pid, created, bound, None
+        return matched_pid, created, bound, bind_warn
     except (OSError, TimeoutError, RuntimeError) as exc:
         return None, False, False, f"app-server project RPC degraded: {exc}"
 
@@ -1001,12 +1062,14 @@ def ensure_codex_project_and_bind(
     allow_create: bool = True,
     use_rpc: bool | None = None,
     promote_source: bool = True,
+    sync_sqlite: bool = True,
+    thread_title: str | None = None,
 ) -> dict[str, Any]:
     """Ensure `workspace_dir` exists as a Codex Desktop project and bind `session_id` to it.
 
-    Prefers official `codex app-server` RPCs (`project/list`, `project/create`, `thread/metadata/update`)
-    when operating against the default local Codex home, then keeps `.codex-global-state.json` and
-    `state_5.sqlite` synchronized with backup, schema validation, and graceful degradation.
+    Batches official `codex app-server` RPCs (`thread/name/set`, `project/list`, `project/create`,
+    `thread/metadata/update`, `threadSection/*`) inside a single short-lived app-server session.
+    Direct SQLite / `.codex-global-state.*` / rollout header writes only run when `sync_sqlite=True`.
     """
     home = codex_home or default_codex_home()
     norm_path = _norm_win_path(workspace_dir)
@@ -1020,69 +1083,132 @@ def ensure_codex_project_and_bind(
     rpc_bound = False
     section_id: str | None = None
     section_created = False
+    title_sync: dict[str, Any] | None = None
     if should_use_rpc:
         try:
             binary = locate_codex_binary(codex_bin)
-            rpc_pid, rpc_created, rpc_bound, rpc_warn = _ensure_project_via_rpc(
-                binary,
-                norm_path,
-                project_name,
-                session_id,
-                allow_create=allow_create,
-            )
-            if rpc_warn:
-                warnings.append(rpc_warn)
-            section_id, section_created, sec_warn = _ensure_thread_section_via_rpc(
-                binary,
-                project_name,
-                session_id,
-                allow_create=allow_create,
-            )
-            if sec_warn:
-                warnings.append(sec_warn)
-        except CodexBinaryNotFoundError:
-            pass
+            session_codex_home = home if codex_home is not None else None
+            with _AppServerSession(binary, timeout=15.0, codex_home=session_codex_home) as session:
+                if thread_title and session_id:
+                    title_sync = set_codex_thread_name(
+                        session_id,
+                        thread_title,
+                        codex_bin=binary,
+                        codex_home=home,
+                        use_rpc=True,
+                        sync_sqlite=sync_sqlite,
+                        rpc_call=session.call,
+                    )
+                if session.broken_reason is None:
+                    rpc_pid, rpc_created, rpc_bound, rpc_warn = _ensure_project_via_rpc(
+                        binary,
+                        norm_path,
+                        project_name,
+                        session_id,
+                        allow_create=allow_create,
+                        rpc_call=session.call,
+                    )
+                    if rpc_warn:
+                        warnings.append(rpc_warn)
+                if session.broken_reason is None:
+                    section_id, section_created, sec_warn = _ensure_thread_section_via_rpc(
+                        binary,
+                        project_name,
+                        session_id,
+                        allow_create=allow_create,
+                        rpc_call=session.call,
+                    )
+                    if sec_warn:
+                        warnings.append(sec_warn)
+                if session.broken_reason is not None and not warnings:
+                    warnings.append(f"app-server session degraded: {session.broken_reason}")
+        except CodexBinaryNotFoundError as exc:
+            warnings.append(str(exc))
+            if thread_title and session_id and title_sync is None:
+                title_sync = set_codex_thread_name(
+                    session_id,
+                    thread_title,
+                    codex_home=home,
+                    use_rpc=False,
+                    sync_sqlite=sync_sqlite,
+                )
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            warnings.append(f"app-server session degraded: {exc}")
+            if thread_title and session_id and title_sync is None:
+                title_sync = set_codex_thread_name(
+                    session_id,
+                    thread_title,
+                    codex_home=home,
+                    use_rpc=False,
+                    sync_sqlite=sync_sqlite,
+                )
+    elif thread_title and session_id:
+        title_sync = set_codex_thread_name(
+            session_id,
+            thread_title,
+            codex_home=home,
+            use_rpc=False,
+            sync_sqlite=sync_sqlite,
+        )
 
-    sq_pid, sq_created, sq_warn = _ensure_sqlite_project(
-        home / "state_5.sqlite",
-        norm_path,
-        project_name,
-        session_id,
-        allow_create=allow_create,
-        preferred_id=rpc_pid,
-        promote_source=promote_source,
-    )
-    if sq_warn:
-        warnings.append(sq_warn)
+    sq_pid: str | None = None
+    sq_created = False
+    sq_warn: str | None = None
+    gs_db_pid: str | None = None
+    gs_db_created = False
+    gs_db_warn: str | None = None
+    gs_pid: str | None = None
+    gs_created = False
+    gs_warn: str | None = None
+    desktop_running = _is_codex_desktop_running()
 
-    canonical_pid = rpc_pid or sq_pid
+    if sync_sqlite:
+        sq_pid, sq_created, sq_warn = _ensure_sqlite_project(
+            home / "state_5.sqlite",
+            norm_path,
+            project_name,
+            session_id,
+            allow_create=allow_create,
+            preferred_id=rpc_pid,
+            promote_source=promote_source,
+        )
+        if sq_warn:
+            warnings.append(sq_warn)
 
-    gs_db_pid, gs_db_created, gs_db_warn = _ensure_global_state_sqlite_project(
-        home / ".codex-global-state.sqlite",
-        home,
-        norm_path,
-        project_name,
-        session_id,
-        allow_create=allow_create,
-        app_server_pid=canonical_pid,
-    )
-    if gs_db_warn:
-        warnings.append(gs_db_warn)
+        canonical_pid = rpc_pid or sq_pid
 
-    gs_pid, gs_created, gs_warn = _ensure_global_state_project(
-        home / ".codex-global-state.json",
-        norm_path,
-        project_name,
-        session_id,
-        allow_create=allow_create,
-        preferred_id=gs_db_pid or canonical_pid,
-    )
-    if gs_warn:
-        warnings.append(gs_warn)
+        gs_db_pid, gs_db_created, gs_db_warn = _ensure_global_state_sqlite_project(
+            home / ".codex-global-state.sqlite",
+            home,
+            norm_path,
+            project_name,
+            session_id,
+            allow_create=allow_create,
+            app_server_pid=canonical_pid,
+        )
+        if gs_db_warn:
+            warnings.append(gs_db_warn)
+
+        gs_pid, gs_created, gs_warn = _ensure_global_state_project(
+            home / ".codex-global-state.json",
+            norm_path,
+            project_name,
+            session_id,
+            allow_create=allow_create,
+            preferred_id=gs_db_pid or canonical_pid,
+        )
+        if gs_warn:
+            warnings.append(gs_warn)
+    else:
+        canonical_pid = rpc_pid
 
     project_id = canonical_pid or gs_db_pid or gs_pid
     created = rpc_created or sq_created or gs_db_created or gs_created
-    desktop_running = _is_codex_desktop_running()
+    local_bound = bool(
+        (sq_pid and not sq_warn)
+        or (gs_db_pid and not gs_db_warn)
+        or (gs_pid and not gs_warn)
+    )
 
     result: dict[str, Any] = {
         "workspace_dir": norm_path,
@@ -1091,10 +1217,13 @@ def ensure_codex_project_and_bind(
         "section_id": section_id,
         "section_created": section_created,
         "created": created,
-        "bound": bool((rpc_bound or project_id) and session_id),
+        "bound": bool((rpc_bound or (sync_sqlite and local_bound)) and session_id),
         "via_rpc": bool(rpc_pid),
+        "sqlite_synced": bool(sync_sqlite),
         "codex_desktop_running": desktop_running,
     }
+    if title_sync is not None:
+        result["title_sync"] = title_sync
     if warnings:
         result["warnings"] = warnings
     if created and desktop_running:

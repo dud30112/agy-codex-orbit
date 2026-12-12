@@ -12,11 +12,13 @@ import type {
   PruneWorktreesResult,
   QuotaStatus,
   ReasoningEffortSetting,
+  RemoveWorktreeResult,
   RoutingMode,
   SendFollowupResult,
   SessionDelta,
   SessionDetail,
   UiLocale,
+  WorktreeDiffResult,
 } from "./types";
 
 interface ToolCallResultLike {
@@ -175,6 +177,7 @@ export class OrbitApi {
     quota_guardrail_enabled?: boolean;
     quota_guardrail_threshold_pct?: number;
     reasoning_effort?: ReasoningEffortSetting;
+    sync_codex_desktop_sqlite?: boolean;
   }): Promise<OrbitSettingsResponse> {
     const res = await this.app.callServerTool({
       name: "orbit_update_settings",
@@ -199,11 +202,28 @@ export class OrbitApi {
     return extractPayload<PruneWorktreesResult>(res as ToolCallResultLike);
   }
 
+  async getWorktreeDiff(sessionId: string): Promise<WorktreeDiffResult> {
+    const res = await this.app.callServerTool({
+      name: "orbit_get_worktree_diff",
+      arguments: { session_id: sessionId },
+    });
+    return extractPayload<WorktreeDiffResult>(res as ToolCallResultLike);
+  }
+
+  async removeWorktree(sessionId: string): Promise<RemoveWorktreeResult> {
+    const res = await this.app.callServerTool({
+      name: "orbit_remove_worktree",
+      arguments: { session_id: sessionId },
+    });
+    return extractPayload<RemoveWorktreeResult>(res as ToolCallResultLike);
+  }
+
   async sendFollowup(
     sessionId: string,
     prompt: string,
     webSearch = false,
     reasoningEffort?: ReasoningEffortSetting,
+    model?: string,
   ): Promise<SendFollowupResult> {
     const args: Record<string, unknown> = {
       session_id: sessionId,
@@ -212,6 +232,9 @@ export class OrbitApi {
     };
     if (reasoningEffort !== undefined) {
       args.reasoning_effort = reasoningEffort;
+    }
+    if (model && model !== "auto") {
+      args.model = model;
     }
     const res = await this.app.callServerTool({
       name: "orbit_send_followup",
@@ -241,6 +264,7 @@ export class OrbitApi {
     mode: IsolationMode = "workspace-write",
     webSearch = false,
     reasoningEffort?: ReasoningEffortSetting,
+    model?: string,
   ): Promise<CreateSessionResult> {
     const args: Record<string, unknown> = {
       workspace_dir: workspaceDir,
@@ -251,6 +275,9 @@ export class OrbitApi {
     };
     if (reasoningEffort !== undefined) {
       args.reasoning_effort = reasoningEffort;
+    }
+    if (model && model !== "auto") {
+      args.model = model;
     }
     const res = await this.app.callServerTool({
       name: "orbit_create_session",

@@ -61,6 +61,8 @@ class DelegationRoundRecord(BaseModel):
     status: DelegationStatus = "running"
     pid: int | None = None
     child_pid: int | None = None
+    stderr_log_path: str | None = None
+    full_output_path: str | None = None
     started_at: str
     ended_at: str | None = None
     duration_ms: int | None = None
@@ -108,6 +110,7 @@ class TurnDetail(BaseModel):
     changed_file_count: int = 0
     error_reason: str | None = None
     error_code: str | None = None
+    full_output_path: str | None = None
     token_usage: TokenUsageSummary | None = None
 
 

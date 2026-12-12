@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from server.delegation_store import DelegationStore
-from server.routing_policy import RoutingMode, load_routing_mode
+from server.routing_policy import MODEL_INHERIT, RoutingMode, load_routing_mode
 from server.session_store import SessionStore
 
 
@@ -228,7 +228,7 @@ def build_profile_overview(
             direct_sessions += 1
             direct_tokens_total += tokens
 
-        if s.model:
+        if s.model and s.model.strip().lower() != MODEL_INHERIT:
             model_counts[s.model] += 1
             model_tokens[s.model] += tokens
         if s.reasoning_effort:

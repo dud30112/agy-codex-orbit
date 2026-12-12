@@ -404,12 +404,12 @@ def test_delegate_cli_binds_reserved_new_session(tmp_path: Path, monkeypatch: py
     title_sync = []
     bindings = []
     monkeypatch.setattr(
-        delegate_cli, "set_codex_thread_name",
-        lambda sid, title, **kwargs: title_sync.append((sid, title)) or {},
-    )
-    monkeypatch.setattr(
         delegate_cli, "ensure_codex_project_and_bind",
-        lambda path, sid, **kwargs: bindings.append((path, sid, kwargs["promote_source"])) or {},
+        lambda path, sid, **kwargs: (
+            title_sync.append((sid, kwargs.get("thread_title"))) if kwargs.get("thread_title") else None,
+            bindings.append((path, sid, kwargs["promote_source"], kwargs.get("sync_sqlite"))),
+            {"title_sync": {"title": kwargs.get("thread_title"), "via_rpc": False}},
+        )[-1],
     )
 
     code, summary = run_delegation(parse_args([
@@ -426,7 +426,8 @@ def test_delegate_cli_binds_reserved_new_session(tmp_path: Path, monkeypatch: py
     [rnd] = record.rounds
     assert (rnd.run_id, rnd.status, rnd.turn_id) == ("run-new", "completed", "turn-001")
     assert (session_id, "agy: New conversation") in title_sync
-    assert (tmp_path.resolve(), session_id, True) in bindings
+    assert (tmp_path.resolve(), session_id, False, False) in bindings
+    assert (tmp_path.resolve(), session_id, True, False) in bindings
 
 
 @pytest.mark.parametrize("source", ["event", "stderr", "unrelated"])
@@ -835,3 +836,167 @@ def test_read_only_followup_reuses_existing_worktree_cwd(tmp_path: Path) -> None
     ]))
     assert fail_code == 2
     assert "Existing worktree directory does not exist" in fail_summary["error"]
+
+
+def test_delegate_cli_persists_full_output_and_respects_max_summary_chars(tmp_path: Path) -> None:
+    sid = "77777777-aaaa-bbbb-cccc-dddddddddddd"
+    data_dir = tmp_path / "plugin-data"
+    long_report = "完整评审报告：" + ("A" * 500) + "尾部结论"
+    stub_py = tmp_path / "long_codex.py"
+    stub_py.write_text(
+        f"""
+import json, sys
+sys.stdin.read()
+for ev in (
+    {{"type": "thread.started", "thread_id": "{sid}"}},
+    {{"type": "turn.started", "turn_id": "turn-long"}},
+    {{"type": "item.completed", "item": {{"type": "agent_message", "text": {long_report!r}}}}},
+    {{"type": "turn.completed"}},
+):
+    print(json.dumps(ev, ensure_ascii=False), flush=True)
+""",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        wrapper = tmp_path / "long_codex.cmd"
+        wrapper.write_text(f'@echo off\n"{sys.executable}" -X utf8 "{stub_py}" %*\n', encoding="utf-8")
+    else:
+        wrapper = tmp_path / "long_codex.sh"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -X utf8 "{stub_py}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+
+    code, summary = run_delegation(parse_args([
+        "--cwd", str(tmp_path),
+        "--mode", "read-only",
+        "--prompt", "长报告测试",
+        "--max-summary-chars", "220",
+        "--data-dir", str(data_dir),
+        "--codex-bin", str(wrapper),
+        "--no-desktop-project-sync",
+    ]))
+    assert code == 0
+    assert summary["summary_truncated"] is True
+    assert summary["final_summary"].endswith("... [truncated]")
+    full_path = Path(summary["full_output_path"])
+    assert full_path.is_file()
+    assert full_path.parent == data_dir / "outputs"
+    assert full_path.read_text(encoding="utf-8").strip() == long_report
+    rec = DelegationStore(data_dir).get_by_session_id(sid)
+    assert rec is not None and rec.rounds[0].full_output_path == str(full_path)
+
+
+def test_delegate_cli_reconciles_incompatible_effort_and_normalizes_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    (codex_home / "models_cache.json").write_text(json.dumps({
+        "models": [
+            {"slug": "gpt-6.3-astra", "priority": 1, "supported_reasoning_levels": ["low", "high", "persistent"]},
+            {"slug": "gpt-6.2-sol", "priority": 2, "default_reasoning_level": "medium", "supported_reasoning_levels": ["low", "medium", "high"]},
+        ]
+    }), encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    sid = "88888888-aaaa-bbbb-cccc-dddddddddddd"
+    fake_codex = _create_fake_codex_cmd(tmp_path, sid)
+    data_dir = tmp_path / "plugin-data"
+
+    code, summary = run_delegation(parse_args([
+        "--cwd", str(tmp_path), "--mode", "read-only",
+        "--model", " gpt-6.2-sol ", "--reasoning-effort", " PERSISTENT ",
+        "--prompt", "Test incompatible effort", "--data-dir", str(data_dir),
+        "--codex-bin", str(fake_codex), "--no-desktop-project-sync",
+    ]))
+    assert code == 0
+    assert summary["model"] == "gpt-6.2-sol"
+    assert summary["reasoning_effort"] == "medium"
+    assert "does not support reasoning_effort 'persistent'" in (summary["warning"] or "")
+
+
+def test_reconcile_liveness_does_not_resurrect_migrated_run_file(tmp_path: Path) -> None:
+    store = DelegationStore(tmp_path / "data")
+    rec, rnd = store.start_round(
+        run_id="run-migrate-1",
+        session_id=None,
+        workspace_dir=str(tmp_path),
+        isolation_mode="read-only",
+        model="gpt-6.2-sol",
+        prompt="hello",
+        pid=999999,
+    )
+    stale_snapshot = store.get_by_run_id(rnd.run_id, verify_liveness=False)
+    assert stale_snapshot is not None
+    old_run_file = store.delegations_dir / "run-migrate-1.json"
+    assert old_run_file.is_file()
+
+    # Simulate bind_session_id migrating run-migrate-1.json -> sid-bound.json and completing it
+    store.bind_session_id("run-migrate-1", "sid-bound")
+    store.update_round("run-migrate-1", status="completed", ended=True)
+    assert not old_run_file.exists()
+
+    # Reconciling the stale pre-migration snapshot must NOT recreate run-migrate-1.json
+    reconciled = store._reconcile_liveness(stale_snapshot)
+    assert not old_run_file.exists()
+    assert reconciled.session_id == "sid-bound"
+    assert reconciled.rounds[0].status == "completed"
+
+
+def test_worktree_diff_porcelain_nul_and_untracked_bounds(tmp_path: Path) -> None:
+    from server import delegation_store
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.txt"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    store = DelegationStore(tmp_path / "data")
+    wt_dir = store.worktrees_dir / "wt-porcelain"
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "codex-orbit/porcelain", str(wt_dir), "HEAD"],
+        cwd=repo, check=True, capture_output=True,
+    )
+    # Untracked file with spaces and unicode, plus large file to verify bounded read
+    spaced = wt_dir / " spaced file 中文.txt"
+    spaced.write_text("hello spaced\n", encoding="utf-8")
+    big = wt_dir / "big.txt"
+    big.write_text("A" * 50000, encoding="utf-8")
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+
+    store.start_round(
+        run_id="run-wt-diff",
+        session_id="sid-wt-diff",
+        workspace_dir=str(repo),
+        isolation_mode="worktree",
+        model="gpt-6.2-sol",
+        prompt="diff test",
+        worktree_path=str(wt_dir),
+        worktree_branch="codex-orbit/porcelain",
+    )
+    store.update_round("run-wt-diff", status="completed", ended=True)
+
+    res = delegation_store.get_session_worktree_diff(store, "sid-wt-diff", max_diff_chars=2000)
+    assert res["available"] is True
+    assert any(" spaced file 中文.txt" in line for line in res["status_lines"])
+    assert "+hello spaced" in res["diff"]
+
+    # Path traversal in _preview_untracked_files must be rejected
+    escaped_preview = delegation_store._preview_untracked_files(wt_dir, ["../outside-secret.txt"], 2000)
+    assert "TOP_SECRET" not in escaped_preview
+
+
+def test_write_full_output_succeeds_even_if_prune_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(*_args, **_kwargs):
+        raise OSError("disk hiccup during prune")
+
+    monkeypatch.setattr(delegate_cli, "_prune_old_files", boom)
+    out = delegate_cli._write_full_output(tmp_path / "outputs", "run-safe", "hello full output")
+    assert out is not None
+    assert Path(out).read_text(encoding="utf-8").strip() == "hello full output"

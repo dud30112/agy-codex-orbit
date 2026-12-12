@@ -139,3 +139,56 @@ def test_doctor_accepts_dev_linked_app_html_from_mcp_config(
     report = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=install, check_quota=False)
     checks = {check["id"]: check for check in report["checks"]}
     assert checks["plugin_install"]["status"] == "ok"
+
+
+def test_doctor_warns_about_higher_priority_newer_model_unless_inheriting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data"
+    save_settings(data_dir, default_model="gpt-6.2-sol", escalation_model="gpt-6.2-astra")
+    codex_home = tmp_path / "codex"
+    (codex_home / "sessions").mkdir(parents=True)
+    (codex_home / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "gpt-6.3-astra", "priority": 1, "visibility": "list"},
+        {"slug": "gpt-6.2-sol", "priority": 2, "visibility": "list"},
+        {"slug": "gpt-6.2-astra", "priority": 3, "visibility": "list"},
+    ]}), encoding="utf-8")
+
+    monkeypatch.setattr(doctor, "locate_codex_binary", lambda explicit: Path(tmp_path / "codex"))
+    monkeypatch.setattr(doctor, "probe_codex_version", lambda path: "codex-cli test")
+    monkeypatch.setattr(doctor, "runtime_pointer_path", lambda: tmp_path / "missing.json")
+
+    report = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=tmp_path, check_quota=False)
+    checks = {check["id"]: check for check in report["checks"]}
+    assert report["newer_models"] == ["gpt-6.3-astra"]
+    assert checks["model_catalog"]["status"] == "warning"
+    assert "gpt-6.3-astra" in checks["model_catalog"]["detail"]
+
+    save_settings(data_dir, default_model="inherit")
+    report_partial = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=tmp_path, check_quota=False)
+    checks_partial = {check["id"]: check for check in report_partial["checks"]}
+    assert report_partial["newer_models"] == ["gpt-6.3-astra", "gpt-6.2-sol"]
+    assert checks_partial["model_catalog"]["status"] == "warning"
+
+    save_settings(data_dir, default_model="inherit", escalation_model="inherit")
+    report_inherit = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=tmp_path, check_quota=False)
+    checks_inherit = {check["id"]: check for check in report_inherit["checks"]}
+    assert report_inherit["newer_models"] == []
+    assert checks_inherit["model_catalog"]["status"] == "ok"
+
+    (codex_home / "models_cache.json").unlink()
+    report_empty = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=tmp_path, check_quota=False)
+    checks_empty = {check["id"]: check for check in report_empty["checks"]}
+    assert checks_empty["model_catalog"]["status"] == "warning"
+
+    # When all configured models are absent from the visible catalog, do not dump entire catalog into newer_models.
+    (codex_home / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "gpt-6.3-astra", "priority": 1, "visibility": "list"},
+        {"slug": "gpt-6.2-sol", "priority": 2, "visibility": "list"},
+    ]}), encoding="utf-8")
+    save_settings(data_dir, default_model="custom-offline-a", escalation_model="custom-offline-b")
+    report_custom = doctor.run_doctor(data_dir=data_dir, codex_home=codex_home, plugin_dir=tmp_path, check_quota=False)
+    checks_custom = {check["id"]: check for check in report_custom["checks"]}
+    assert report_custom["newer_models"] == []
+    assert checks_custom["model_catalog"]["status"] == "warning"
+    assert "Higher-priority model available" not in checks_custom["model_catalog"]["detail"]

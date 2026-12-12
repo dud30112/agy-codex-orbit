@@ -208,6 +208,34 @@ export interface Strings {
   summaryMoreFiles: (n: number) => string;
   summaryConclusion: string;
   summaryAborted: string;
+  modelInheritLabel: string;
+  modelAutoLabel: string;
+  modelAutoShort: string;
+  modelSelectAria: string;
+  refreshModelsTip: string;
+  toastModelsRefreshed: string;
+  syncDesktopSqliteLabel: string;
+  syncDesktopSqliteTip: string;
+  newerModelBanner: (slug: string) => string;
+  viewWorktreeDiff: string;
+  worktreeDiffTitle: string;
+  worktreeDiffLoading: string;
+  worktreeDiffEmpty: string;
+  worktreeDiffReadFailed: string;
+  worktreeDiffTruncated: string;
+  worktreeUnmergedCommits: (n: number) => string;
+  removeWorktreeBtn: string;
+  removingWorktree: string;
+  toastWorktreeRemoved: string;
+  toastWorktreeRemovedWithWarn: (e: string) => string;
+  toastWorktreeRemoveFailed: (e: string) => string;
+  openFullOutput: string;
+  openFullOutputTip: string;
+  copyFullOutputTip: string;
+  toastOpenFileFailed: (path: string) => string;
+  toastPathCopied: string;
+  toastCopyPathFailed: (path: string) => string;
+  closeBtn: string;
 }
 
 const ZH_CN: Strings = {
@@ -362,6 +390,34 @@ const ZH_CN: Strings = {
   summaryMoreFiles: (n) => `… 及另外 ${n} 个文件`,
   summaryConclusion: "结论摘要",
   summaryAborted: "中止/错误",
+  modelInheritLabel: "继承 Codex 配置 (inherit)",
+  modelAutoLabel: "自动（按调度策略）",
+  modelAutoShort: "模型: 自动",
+  modelSelectAria: "指定模型",
+  refreshModelsTip: "刷新本地 Codex 模型列表",
+  toastModelsRefreshed: "模型列表已刷新",
+  syncDesktopSqliteLabel: "同步 Codex Desktop 本地库",
+  syncDesktopSqliteTip: "开启后会回写 state_5.sqlite 与 rollout 头部以在 Codex Desktop 侧栏显示 exec 会话；关闭则仅走官方 RPC（更安全，但桌面侧栏默认隐藏 exec 会话）",
+  newerModelBanner: (slug) => `检测到更高优先级新模型：${slug}`,
+  viewWorktreeDiff: "查看 Diff",
+  worktreeDiffTitle: "Worktree 变更 Diff",
+  worktreeDiffLoading: "正在读取变更…",
+  worktreeDiffEmpty: "当前 Worktree 无未提交变更。",
+  worktreeDiffReadFailed: "无法读取 Worktree 变更。",
+  worktreeDiffTruncated: "Diff 内容较长，已截断显示前 60,000 个字符。",
+  worktreeUnmergedCommits: (n) => `分支含 ${n} 条尚未合并的提交：`,
+  removeWorktreeBtn: "清理 Worktree",
+  removingWorktree: "清理中…",
+  toastWorktreeRemoved: "已清理当前会话 Worktree",
+  toastWorktreeRemovedWithWarn: (e) => `已清理 Worktree（附带警告：${e}）`,
+  toastWorktreeRemoveFailed: (e) => `清理 Worktree 失败：${e}`,
+  openFullOutput: "完整输出",
+  openFullOutputTip: "在侧栏打开本轮落盘的完整 Markdown 输出",
+  copyFullOutputTip: "复制本轮完整 Markdown 输出文件路径",
+  toastOpenFileFailed: (path) => `宿主无法直接打开该文件，路径：${path}`,
+  toastPathCopied: "已复制完整输出路径",
+  toastCopyPathFailed: (path) => `复制路径失败，请手动复制：${path}`,
+  closeBtn: "关闭",
 };
 
 const ZH_TW: Strings = {
@@ -516,6 +572,34 @@ const ZH_TW: Strings = {
   summaryMoreFiles: (n) => `… 及另外 ${n} 個檔案`,
   summaryConclusion: "結論摘要",
   summaryAborted: "中止/錯誤",
+  modelInheritLabel: "繼承 Codex 設定 (inherit)",
+  modelAutoLabel: "自動（依排程策略）",
+  modelAutoShort: "模型: 自動",
+  modelSelectAria: "指定模型",
+  refreshModelsTip: "重新整理本機 Codex 模型清單",
+  toastModelsRefreshed: "模型清單已重新整理",
+  syncDesktopSqliteLabel: "同步 Codex Desktop 本機庫",
+  syncDesktopSqliteTip: "開啟後會回寫 state_5.sqlite 與 rollout 標頭以在 Codex Desktop 側欄顯示 exec 工作階段；關閉則僅走官方 RPC（較安全，但桌面側欄預設隱藏 exec 工作階段）",
+  newerModelBanner: (slug) => `偵測到更高優先級新模型：${slug}`,
+  viewWorktreeDiff: "檢視 Diff",
+  worktreeDiffTitle: "Worktree 變更 Diff",
+  worktreeDiffLoading: "正在讀取變更…",
+  worktreeDiffEmpty: "目前 Worktree 無未提交變更。",
+  worktreeDiffReadFailed: "無法讀取 Worktree 變更。",
+  worktreeDiffTruncated: "Diff 內容較長，已截斷顯示前 60,000 個字元。",
+  worktreeUnmergedCommits: (n) => `分支含 ${n} 筆尚未合併的提交：`,
+  removeWorktreeBtn: "清理 Worktree",
+  removingWorktree: "清理中…",
+  toastWorktreeRemoved: "已清理目前工作階段 Worktree",
+  toastWorktreeRemovedWithWarn: (e) => `已清理 Worktree（附帶警告：${e}）`,
+  toastWorktreeRemoveFailed: (e) => `清理 Worktree 失敗：${e}`,
+  openFullOutput: "完整輸出",
+  openFullOutputTip: "在側欄開啟本輪落盤的完整 Markdown 輸出",
+  copyFullOutputTip: "複製本輪完整 Markdown 輸出檔案路徑",
+  toastOpenFileFailed: (path) => `宿主無法直接開啟該檔案，路徑：${path}`,
+  toastPathCopied: "已複製完整輸出路徑",
+  toastCopyPathFailed: (path) => `複製路徑失敗，請手動複製：${path}`,
+  closeBtn: "關閉",
 };
 
 const EN: Strings = {
@@ -670,6 +754,34 @@ const EN: Strings = {
   summaryMoreFiles: (n) => `… and ${n} more files`,
   summaryConclusion: "Conclusion",
   summaryAborted: "Aborted / Error",
+  modelInheritLabel: "Inherit Codex config (inherit)",
+  modelAutoLabel: "Auto (by policy)",
+  modelAutoShort: "Model: Auto",
+  modelSelectAria: "Model override",
+  refreshModelsTip: "Refresh local Codex model catalog",
+  toastModelsRefreshed: "Model catalog refreshed",
+  syncDesktopSqliteLabel: "Sync Codex Desktop SQLite",
+  syncDesktopSqliteTip: "Write state_5.sqlite and rollout header so exec threads appear in Codex Desktop sidebar; off uses official RPC only (safer, but Desktop hides exec threads by default)",
+  newerModelBanner: (slug) => `Newer top-priority model available: ${slug}`,
+  viewWorktreeDiff: "View Diff",
+  worktreeDiffTitle: "Worktree Changes Diff",
+  worktreeDiffLoading: "Loading diff…",
+  worktreeDiffEmpty: "No uncommitted changes in this worktree.",
+  worktreeDiffReadFailed: "Unable to read worktree diff.",
+  worktreeDiffTruncated: "Diff output truncated at 60,000 characters.",
+  worktreeUnmergedCommits: (n) => `${n} unmerged commit(s) on this branch:`,
+  removeWorktreeBtn: "Remove Worktree",
+  removingWorktree: "Removing…",
+  toastWorktreeRemoved: "Session worktree removed",
+  toastWorktreeRemovedWithWarn: (e) => `Worktree removed (warning: ${e})`,
+  toastWorktreeRemoveFailed: (e) => `Worktree removal failed: ${e}`,
+  openFullOutput: "Full output",
+  openFullOutputTip: "Open the complete saved Markdown output for this round",
+  copyFullOutputTip: "Copy the saved Markdown output file path",
+  toastOpenFileFailed: (path) => `Host could not open file directly: ${path}`,
+  toastPathCopied: "Full output path copied",
+  toastCopyPathFailed: (path) => `Could not copy path automatically: ${path}`,
+  closeBtn: "Close",
 };
 
 const JA: Strings = {
@@ -824,6 +936,34 @@ const JA: Strings = {
   summaryMoreFiles: (n) => `… 他 ${n} 件`,
   summaryConclusion: "結論サマリー",
   summaryAborted: "中断 / エラー",
+  modelInheritLabel: "Codex 設定を継承 (inherit)",
+  modelAutoLabel: "自動（ポリシーに従う）",
+  modelAutoShort: "モデル: 自動",
+  modelSelectAria: "モデル指定",
+  refreshModelsTip: "ローカル Codex モデル一覧を更新",
+  toastModelsRefreshed: "モデル一覧を更新しました",
+  syncDesktopSqliteLabel: "Codex Desktop SQLite 同期",
+  syncDesktopSqliteTip: "有効にすると state_5.sqlite と rollout ヘッダを同期し Codex Desktop サイドバーに表示します。無効時は公式 RPC のみ使用（安全ですが exec スレッドは既定で非表示）",
+  newerModelBanner: (slug) => `新しい優先モデルが利用可能です: ${slug}`,
+  viewWorktreeDiff: "Diff を表示",
+  worktreeDiffTitle: "Worktree 変更差分",
+  worktreeDiffLoading: "差分を読み込み中…",
+  worktreeDiffEmpty: "未コミットの変更はありません。",
+  worktreeDiffReadFailed: "Worktree の差分を読み込めませんでした。",
+  worktreeDiffTruncated: "差分が大きいため先頭 60,000 文字で省略しました。",
+  worktreeUnmergedCommits: (n) => `未マージのコミット ${n} 件:`,
+  removeWorktreeBtn: "Worktree を削除",
+  removingWorktree: "削除中…",
+  toastWorktreeRemoved: "Worktree を削除しました",
+  toastWorktreeRemovedWithWarn: (e) => `Worktree を削除しました（警告: ${e}）`,
+  toastWorktreeRemoveFailed: (e) => `Worktree の削除に失敗: ${e}`,
+  openFullOutput: "全文出力",
+  openFullOutputTip: "保存された完全な Markdown 出力を開く",
+  copyFullOutputTip: "完全な Markdown 出力ファイルパスをコピー",
+  toastOpenFileFailed: (path) => `ホストからファイルを開けませんでした: ${path}`,
+  toastPathCopied: "出力ファイルパスをコピーしました",
+  toastCopyPathFailed: (path) => `パスのコピーに失敗しました: ${path}`,
+  closeBtn: "閉じる",
 };
 
 export function getStrings(locale: ResolvedLocale): Strings {
@@ -976,6 +1116,7 @@ export function effortShortLabel(effort: string | null | undefined, locale: Reso
       xhigh: "XHigh",
       max: "Max",
       ultra: "Ultra",
+      persistent: "Persistent",
     };
     return enMap[low] ?? effort;
   }
@@ -987,6 +1128,7 @@ export function effortShortLabel(effort: string | null | undefined, locale: Reso
       xhigh: "極高",
       max: "最大",
       ultra: "Ultra",
+      persistent: "持久",
     };
     return twMap[low] ?? effort;
   }
@@ -998,6 +1140,7 @@ export function effortShortLabel(effort: string | null | undefined, locale: Reso
       xhigh: "超高",
       max: "最大",
       ultra: "Ultra",
+      persistent: "持続",
     };
     return jaMap[low] ?? effort;
   }
@@ -1008,6 +1151,7 @@ export function effortShortLabel(effort: string | null | undefined, locale: Reso
     xhigh: "极高",
     max: "最大",
     ultra: "Ultra",
+    persistent: "持久",
   };
   return map[low] ?? effort;
 }
@@ -1023,6 +1167,7 @@ export function effortLabel(effort: string | null | undefined, locale: ResolvedL
       xhigh: "極高 (xhigh)",
       max: "最大 (max)",
       ultra: "Ultra",
+      persistent: "持久 (persistent)",
     };
     return twMap[effort.toLowerCase()] ?? effort;
   }
@@ -1034,6 +1179,7 @@ export function effortLabel(effort: string | null | undefined, locale: ResolvedL
       xhigh: "超高 (xhigh)",
       max: "最大 (max)",
       ultra: "Ultra",
+      persistent: "持続 (persistent)",
     };
     return jaMap[effort.toLowerCase()] ?? effort;
   }
@@ -1044,6 +1190,7 @@ export function effortLabel(effort: string | null | undefined, locale: ResolvedL
     xhigh: "极高 (xhigh)",
     max: "最大 (max)",
     ultra: "Ultra",
+    persistent: "持久 (persistent)",
   };
   return map[effort.toLowerCase()] ?? effort;
 }

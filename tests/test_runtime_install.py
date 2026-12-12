@@ -371,3 +371,61 @@ def test_sync_global_rules_edge_cases(tmp_path):
     ml_result = multiline_setext.read_text(encoding="utf-8")
     assert "旧内容" not in ml_result
     assert "第一行标题\n第二行标题\n=====\n- 保留正文" in ml_result
+
+
+def test_installer_portable_command_and_cleans_build_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installer_source: Path,
+) -> None:
+    plugin_root = tmp_path / "plugins" / "agy-codex-orbit"
+    python_relative = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+
+    def run(command, **kwargs):
+        if "pip" in command:
+            (plugin_root / "build" / "lib").mkdir(parents=True, exist_ok=True)
+            (plugin_root / "agy_codex_orbit.egg-info").mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(setup_plugin.subprocess, "run", run)
+    assert setup_plugin.setup_plugin(installer_source, plugin_root, portable_command=True) == 0
+    config = json.loads((plugin_root / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]["codex_orbit"]
+    assert config["command"] == f"${{PLUGIN_ROOT}}/{python_relative}"
+    assert not (plugin_root / "build").exists()
+    assert not list(plugin_root.glob("*.egg-info"))
+
+
+def test_installer_reuses_healthy_venv_and_clears_broken_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installer_source: Path,
+) -> None:
+    plugin_root = tmp_path / "plugins" / "agy-codex-orbit"
+    python_relative = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+    installed_python = plugin_root / python_relative
+    installed_python.parent.mkdir(parents=True, exist_ok=True)
+    installed_python.touch()
+
+    commands: list[list[str]] = []
+
+    def run(command, **kwargs):
+        commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(setup_plugin.subprocess, "run", run)
+    monkeypatch.setattr(setup_plugin, "_is_usable_venv", lambda p: True)
+    assert setup_plugin.setup_plugin(installer_source, plugin_root) == 0
+    assert not any("venv" in cmd for cmd in commands)
+
+    commands.clear()
+    monkeypatch.setattr(setup_plugin, "_is_usable_venv", lambda p: False)
+    assert setup_plugin.setup_plugin(installer_source, plugin_root) == 0
+    assert [sys.executable, "-m", "venv", "--clear", str(plugin_root / ".venv")] in commands
+
+
+def test_is_usable_venv_requires_pyvenv_cfg_and_isolated_prefix(tmp_path: Path) -> None:
+    fake_py = tmp_path / ".venv" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+    fake_py.parent.mkdir(parents=True)
+    fake_py.touch()
+    # Missing pyvenv.cfg must be rejected before even spawning python.
+    assert setup_plugin._is_usable_venv(fake_py) is False
+    # Current test runner's venv python has pyvenv.cfg and sys.prefix != sys.base_prefix.
+    cur_py = Path(sys.executable)
+    if (cur_py.parent.parent / "pyvenv.cfg").is_file() and sys.prefix != sys.base_prefix:
+        assert setup_plugin._is_usable_venv(cur_py) is True

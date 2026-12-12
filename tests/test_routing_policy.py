@@ -414,3 +414,71 @@ def test_cli_doctor_and_prune_dispatch(tmp_path: Path, monkeypatch: pytest.Monke
     assert cli("--prune-worktrees") == (0, result)
     result["errors"].append("Unable to remove worktree")
     assert cli("--prune-worktrees") == (1, result)
+
+
+def test_persistent_dynamic_efforts_inherit_model_and_sqlite_toggle(tmp_path: Path) -> None:
+    assert "persistent" in VALID_EFFORTS
+    saved = save_settings(
+        tmp_path,
+        default_model=" INHERIT ",
+        escalation_model="gpt-6.3-astra",
+        reasoning_effort="persistent",
+        sync_codex_desktop_sqlite=True,
+    )
+    assert saved.default_model == "inherit"
+    assert saved.reasoning_effort == "persistent"
+    assert saved.sync_codex_desktop_sqlite is True
+    assert load_settings(tmp_path) == saved
+
+    # Dynamic future effort accepted when declared via extra_efforts AND preserved when callers pass extra_efforts
+    dyn = save_settings(tmp_path, reasoning_effort="future_deep", extra_efforts=["future_deep"])
+    assert dyn.reasoning_effort == "future_deep"
+    assert load_settings(tmp_path, extra_efforts=["future_deep"]).reasoning_effort == "future_deep"
+    save_ui_locale("en", tmp_path, extra_efforts=["future_deep"])
+    save_routing_mode("silent_best", tmp_path, extra_efforts=["future_deep"])
+    assert load_settings(tmp_path, extra_efforts=["future_deep"]).reasoning_effort == "future_deep"
+
+    # Corrupt reasoning_effort on disk is NOT preserved when saving unrelated settings
+    settings_file = tmp_path / "settings.json"
+    corrupt = json.loads(settings_file.read_text(encoding="utf-8"))
+    corrupt["reasoning_effort"] = 'invalid"injected'
+    settings_file.write_text(json.dumps(corrupt), encoding="utf-8")
+    cleaned = save_settings(tmp_path, ui_locale="zh-CN")
+    assert cleaned.reasoning_effort == "auto"
+    assert json.loads(settings_file.read_text(encoding="utf-8"))["reasoning_effort"] == "auto"
+
+    # --confirm-if-needed must NOT be bypassed by --model auto or --model ""
+    save_routing_mode("ask", tmp_path)
+    for model_arg in ("auto", "  AUTO ", ""):
+        code, confirm_out = run_delegation(parse_args([
+            "--confirm-if-needed", "--task-tier", "complex", "--model", model_arg,
+            "--prompt", "test", "--data-dir", str(tmp_path),
+            "--codex-bin", str(tmp_path / "missing-codex.exe"),
+        ]))
+        assert code == 0
+        assert confirm_out["status"] == "needs_confirmation"
+
+    # ask mode skips confirmation when default and escalation models are identical
+    same = resolve_route(
+        routing_mode="ask", task_tier="complex",
+        default_model="inherit", escalation_model="inherit",
+    )
+    assert same.requires_confirmation is False
+    assert same.model == "inherit"
+
+    # CLI flags for sqlite sync and inherit build_codex_command behavior
+    code, out = run_delegation(parse_args(["--set-desktop-sqlite-sync", "off", "--data-dir", str(tmp_path)]))
+    assert code == 0 and out["sync_codex_desktop_sqlite"] is False
+
+    cmd = delegate_cli.build_codex_command(
+        codex_bin=Path("codex"),
+        exec_cwd=tmp_path,
+        isolation_mode="read-only",
+        session_id=None,
+        model="inherit",
+        reasoning_effort="persistent",
+        last_message_file=tmp_path / "last.txt",
+        skip_git_check=True,
+    )
+    assert "-m" not in cmd
+    assert 'model_reasoning_effort="persistent"' in cmd
