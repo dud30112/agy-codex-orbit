@@ -528,7 +528,7 @@ class RolloutParseState:
                 turn.duration_ms = int(pl["duration_ms"])
             last_msg = pl.get("last_agent_message")
             if isinstance(last_msg, str) and last_msg.strip() and not turn.messages_by_id:
-                text, _ = _truncate(last_msg.strip(), MAX_ASSISTANT_TEXT_CHARS)
+                text = last_msg.strip()
                 blk_id = f"final:{turn.turn_id}"
                 turn.messages_by_id[blk_id] = AssistantBlock(
                     id=blk_id, phase="final", text=text, timestamp=turn.completed_at
@@ -624,14 +624,13 @@ class RolloutParseState:
         if itype == "AgentMessage":
             text = _extract_content_text(item.get("content"))
             if text:
-                clipped, _ = _truncate(text, MAX_ASSISTANT_TEXT_CHARS)
                 phase = item.get("phase") if isinstance(item.get("phase"), str) else "final"
                 if item_id not in turn.messages_by_id:
                     turn.message_order.append(item_id)
                 turn.messages_by_id[item_id] = AssistantBlock(
                     id=item_id,
                     phase=phase,
-                    text=clipped,
+                    text=text,
                     timestamp=timestamp,
                 )
             return
@@ -698,12 +697,11 @@ class RolloutParseState:
                     turn.dirty = True
             elif role == "assistant":
                 msg_id = str(pl.get("id") or f"resp:{len(turn.fallback_message_order)}")
-                clipped, _ = _truncate(text, MAX_ASSISTANT_TEXT_CHARS)
                 phase = pl.get("phase") if isinstance(pl.get("phase"), str) else "final"
                 if msg_id not in turn.fallback_messages_by_id:
                     turn.fallback_message_order.append(msg_id)
                 turn.fallback_messages_by_id[msg_id] = AssistantBlock(
-                    id=msg_id, phase=phase, text=clipped, timestamp=timestamp
+                    id=msg_id, phase=phase, text=text, timestamp=timestamp
                 )
                 turn.dirty = True
             return

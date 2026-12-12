@@ -426,8 +426,8 @@ def test_delegate_cli_binds_reserved_new_session(tmp_path: Path, monkeypatch: py
     [rnd] = record.rounds
     assert (rnd.run_id, rnd.status, rnd.turn_id) == ("run-new", "completed", "turn-001")
     assert (session_id, "agy: New conversation") in title_sync
-    assert (tmp_path.resolve(), session_id, False, False) in bindings
-    assert (tmp_path.resolve(), session_id, True, False) in bindings
+    assert (tmp_path.resolve(), session_id, False, True) in bindings
+    assert (tmp_path.resolve(), session_id, True, True) in bindings
 
 
 @pytest.mark.parametrize("source", ["event", "stderr", "unrelated"])

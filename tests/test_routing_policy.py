@@ -467,6 +467,7 @@ def test_persistent_dynamic_efforts_inherit_model_and_sqlite_toggle(tmp_path: Pa
     assert same.model == "inherit"
 
     # CLI flags for sqlite sync and inherit build_codex_command behavior
+    assert load_settings(tmp_path / "fresh-default").sync_codex_desktop_sqlite is True
     code, out = run_delegation(parse_args(["--set-desktop-sqlite-sync", "off", "--data-dir", str(tmp_path)]))
     assert code == 0 and out["sync_codex_desktop_sqlite"] is False
 

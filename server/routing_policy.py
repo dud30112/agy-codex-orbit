@@ -48,7 +48,7 @@ class OrbitSettings:
     quota_guardrail_enabled: bool = True
     quota_guardrail_threshold_pct: int = DEFAULT_QUOTA_GUARDRAIL_THRESHOLD_PCT
     reasoning_effort: ReasoningEffortSetting = DEFAULT_REASONING_EFFORT
-    sync_codex_desktop_sqlite: bool = False
+    sync_codex_desktop_sqlite: bool = True
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -164,7 +164,7 @@ def _parse_settings(
             raw.get("reasoning_effort"),
             extra_efforts=extra_efforts,
         ) or DEFAULT_REASONING_EFFORT,
-        sync_codex_desktop_sqlite=sync_sqlite if isinstance(sync_sqlite, bool) else False,
+        sync_codex_desktop_sqlite=sync_sqlite if isinstance(sync_sqlite, bool) else True,
     )
 
 

@@ -408,3 +408,51 @@ def test_subagent_rollouts_do_not_duplicate_or_hijack_parent_session(tmp_path: P
     detail, _ = store.get_session_detail(parent_id)
     assert detail is not None
     assert detail.turns[0].assistant_messages[-1].text == "Parent synthesized report."
+
+
+def test_long_assistant_message_is_not_truncated(tmp_path: Path) -> None:
+    day_dir = tmp_path / "sessions" / "2026" / "12" / "13"
+    day_dir.mkdir(parents=True)
+    sid = "33333333-aaaa-bbbb-cccc-000000000000"
+    rollout = day_dir / f"rollout-2026-12-13T01-00-00-{sid}.jsonl"
+    long_text = ("长正文段落测试。" * 4500) + "\n结尾完整标记"
+    assert len(long_text) > 30000
+    records = [
+        {
+            "timestamp": "2026-12-13T01:00:00Z",
+            "type": "session_meta",
+            "payload": {"id": sid, "cwd": "D:\\work\\demo"},
+        },
+        {
+            "timestamp": "2026-12-13T01:00:01Z",
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "t1"},
+        },
+        {
+            "timestamp": "2026-12-13T01:00:02Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "msg-long-1",
+                    "phase": "final",
+                    "content": [{"type": "Text", "text": long_text}],
+                },
+            },
+        },
+        {
+            "timestamp": "2026-12-13T01:00:03Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "t1", "duration_ms": 2000},
+        },
+    ]
+    rollout.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+
+    store = SessionStore(sessions_dir=tmp_path / "sessions")
+    detail, _ = store.get_session_detail(sid)
+    assert detail is not None
+    rendered = detail.turns[0].assistant_messages[0].text
+    assert rendered == long_text
+    assert "[truncated]" not in rendered
