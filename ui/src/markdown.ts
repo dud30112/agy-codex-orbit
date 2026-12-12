@@ -1,9 +1,12 @@
 /**
- * Zero-dependency, XSS-safe GitHub Flavored Markdown (GFM) renderer for Codex replies.
+ * XSS-safe GitHub Flavored Markdown (GFM) + LaTeX (KaTeX) renderer for Codex replies.
  * Supports headings, GFM tables, fenced code blocks, lists (ordered/unordered/task),
- * blockquotes, horizontal rules, inline code, bold/italic/strikethrough, external links,
+ * blockquotes, horizontal rules, display & inline LaTeX math (\[...\], $$...$$, \(...\), $...$),
+ * inline code, bold/italic/strikethrough, external links,
  * and Codex-style local file links (e.g. [file.py](/D:/repo/file.py:123)).
  */
+
+import katex from "katex";
 
 export function escapeHtml(text: string): string {
   return text
@@ -25,6 +28,222 @@ const HR_RE = /^\s*(?:[-*_]\s*){3,}$/;
 const UL_RE = /^\s*[-*+]\s+(.*)$/;
 const OL_RE = /^\s*\d+\.\s+(.*)$/;
 const BQ_RE = /^\s*>\s?(.*)$/;
+const BLOCK_MATH_ENV_OPEN_RE =
+  /^\s*\\begin\{(equation\*?|align\*?|gather\*?|aligned|gathered|cases)\}/;
+
+function isEscaped(text: string, idx: number): boolean {
+  let backslashes = 0;
+  for (let p = idx - 1; p >= 0 && text[p] === "\\"; p -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function renderLatex(expr: string, displayMode: boolean): string {
+  const trimmed = expr.trim();
+  if (!trimmed) return "";
+  try {
+    const rendered = katex.renderToString(trimmed, {
+      displayMode,
+      throwOnError: false,
+      strict: "ignore",
+      trust: false,
+      output: "htmlAndMathml",
+    });
+    return displayMode
+      ? `<div class="md-math-block">${rendered}</div>`
+      : `<span class="md-math-inline">${rendered}</span>`;
+  } catch {
+    return displayMode
+      ? `<pre class="md-math-fallback"><code>${escapeHtml(trimmed)}</code></pre>`
+      : `<code>${escapeHtml(trimmed)}</code>`;
+  }
+}
+
+function matchBlockMath(lines: string[], startIdx: number): { expr: string; nextIdx: number } | null {
+  const line = lines[startIdx];
+
+  // Single-line \[ ... \] (only when the entire line is a single display formula)
+  const singleBracket = /^\s*\\\[(.+?)\\\]\s*$/.exec(line);
+  if (
+    singleBracket &&
+    !singleBracket[1].includes("\\]") &&
+    !isEscaped(singleBracket[1], singleBracket[1].length)
+  ) {
+    return { expr: singleBracket[1], nextIdx: startIdx + 1 };
+  }
+
+  // Multi-line \[ ... \]
+  const openBracket = /^\s*\\\[(.*)$/.exec(line);
+  if (openBracket && !openBracket[1].includes("\\]")) {
+    const body: string[] = [];
+    if (openBracket[1].trim()) body.push(openBracket[1]);
+    for (let j = startIdx + 1; j < lines.length; j += 1) {
+      const closeBracket = /^(.*?)\\\]\s*$/.exec(lines[j]);
+      if (closeBracket && !isEscaped(closeBracket[1], closeBracket[1].length)) {
+        if (closeBracket[1].trim()) body.push(closeBracket[1]);
+        return { expr: body.join("\n"), nextIdx: j + 1 };
+      }
+      body.push(lines[j]);
+    }
+  }
+
+  // Single-line $$ ... $$ (only when the entire line is a single display formula)
+  const singleDollar = /^\s*\$\$(.+?)\$\$\s*$/.exec(line);
+  if (singleDollar && !singleDollar[1].includes("$$")) {
+    return { expr: singleDollar[1], nextIdx: startIdx + 1 };
+  }
+
+  // Multi-line $$ ... $$
+  const openDollar = /^\s*\$\$(.*)$/.exec(line);
+  if (openDollar && !openDollar[1].includes("$$")) {
+    const body: string[] = [];
+    if (openDollar[1].trim()) body.push(openDollar[1]);
+    for (let j = startIdx + 1; j < lines.length; j += 1) {
+      const closeDollar = /^(.*?)\$\$\s*$/.exec(lines[j]);
+      if (closeDollar) {
+        if (closeDollar[1].trim()) body.push(closeDollar[1]);
+        return { expr: body.join("\n"), nextIdx: j + 1 };
+      }
+      body.push(lines[j]);
+    }
+  }
+
+  // Bare LaTeX display environments (\begin{align*}...\end{align*}, etc.)
+  const envOpen = BLOCK_MATH_ENV_OPEN_RE.exec(line);
+  if (envOpen) {
+    const envName = envOpen[1].replace("*", "\\*");
+    const closeRe = new RegExp(`\\\\end\\{${envName}\\}\\s*$`);
+    for (let j = startIdx; j < lines.length; j += 1) {
+      if (closeRe.test(lines[j])) {
+        return { expr: lines.slice(startIdx, j + 1).join("\n"), nextIdx: j + 1 };
+      }
+    }
+  }
+
+  return null;
+}
+
+function findUnescapedSeq(text: string, seq: string, from: number, allowNewline: boolean): number {
+  let idx = from;
+  while (idx < text.length) {
+    if (!allowNewline && text[idx] === "\n") return -1;
+    // Never cross an existing code placeholder.
+    if (text[idx] === "\u0000") return -1;
+    if (text.startsWith(seq, idx) && !isEscaped(text, idx)) {
+      return idx;
+    }
+    idx += 1;
+  }
+  return -1;
+}
+
+function extractInlineMath(raw: string): { text: string; tokens: string[] } {
+  const tokens: string[] = [];
+  let out = "";
+  let i = 0;
+
+  while (i < raw.length) {
+    // Preserve already-extracted placeholders verbatim.
+    if (raw[i] === "\u0000") {
+      const endTok = raw.indexOf("\u0000", i + 1);
+      if (endTok !== -1) {
+        out += raw.slice(i, endTok + 1);
+        i = endTok + 1;
+        continue;
+      }
+    }
+
+    // Escaped dollar \$ renders as a literal $ without opening math.
+    if (raw[i] === "\\" && raw[i + 1] === "$" && !isEscaped(raw, i)) {
+      out += "$";
+      i += 2;
+      continue;
+    }
+
+    // Inline/embedded display math \[ ... \]
+    if (raw[i] === "\\" && raw[i + 1] === "[" && !isEscaped(raw, i)) {
+      const closeIdx = findUnescapedSeq(raw, "\\]", i + 2, true);
+      if (closeIdx !== -1) {
+        const body = raw.slice(i + 2, closeIdx);
+        if (body.trim()) {
+          const idx = tokens.length;
+          tokens.push(renderLatex(body, true));
+          out += `\u0000MATH${idx}\u0000`;
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    // Inline math \( ... \)
+    if (raw[i] === "\\" && raw[i + 1] === "(" && !isEscaped(raw, i)) {
+      const closeIdx = findUnescapedSeq(raw, "\\)", i + 2, true);
+      if (closeIdx !== -1) {
+        const body = raw.slice(i + 2, closeIdx);
+        if (body.trim() && !body.includes("\n\n")) {
+          const idx = tokens.length;
+          tokens.push(renderLatex(body, false));
+          out += `\u0000MATH${idx}\u0000`;
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    // Inline/embedded display math $$ ... $$
+    if (raw[i] === "$" && raw[i + 1] === "$" && !isEscaped(raw, i)) {
+      const closeIdx = findUnescapedSeq(raw, "$$", i + 2, true);
+      if (closeIdx !== -1) {
+        const body = raw.slice(i + 2, closeIdx);
+        if (body.trim()) {
+          const idx = tokens.length;
+          tokens.push(renderLatex(body, true));
+          out += `\u0000MATH${idx}\u0000`;
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    // Inline math $ ... $ (Pandoc/GFM boundary rules to avoid currency/env false positives)
+    if (raw[i] === "$" && raw[i + 1] !== "$" && !isEscaped(raw, i)) {
+      const prevChar = i > 0 ? raw[i - 1] : "";
+      const nextChar = raw[i + 1] ?? "";
+      if (nextChar && !/\s/.test(nextChar) && nextChar !== "\u0000" && !/[A-Za-z0-9]/.test(prevChar)) {
+        let j = i + 1;
+        let closeIdx = -1;
+        while (j < raw.length) {
+          if (raw[j] === "\n" || raw[j] === "\u0000") break;
+          if (raw[j] === "$" && raw[j + 1] !== "$" && !isEscaped(raw, j)) {
+            const beforeClose = raw[j - 1];
+            const afterClose = raw[j + 1] ?? "";
+            if (!/\s/.test(beforeClose) && !/[0-9]/.test(afterClose)) {
+              closeIdx = j;
+              break;
+            }
+          }
+          j += 1;
+        }
+        if (closeIdx !== -1) {
+          const body = raw.slice(i + 1, closeIdx);
+          if (body.trim()) {
+            const idx = tokens.length;
+            tokens.push(renderLatex(body, false));
+            out += `\u0000MATH${idx}\u0000`;
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += raw[i];
+    i += 1;
+  }
+
+  return { text: out, tokens };
+}
 
 function splitTableRow(line: string): string[] {
   let trimmed = line.trim();
@@ -96,17 +315,23 @@ function normalizeLocalFileTarget(rawTarget: string): { filePath: string; displa
 }
 
 function renderInline(raw: string, opts: RenderMarkdownOptions): string {
-  // 1. Extract inline code spans before escaping/transforming so markdown chars inside code stay intact.
+  // Strip any NUL bytes from input so internal placeholder tokens cannot be spoofed.
+  const sanitized = raw.includes("\u0000") ? raw.replace(/\u0000/g, "") : raw;
+
+  // 1. Extract inline code spans before escaping/transforming so markdown & math chars inside code stay intact.
   const codeTokens: string[] = [];
-  const withCodePlaceholders = raw.replace(/(`+)([^\n]*?)\1/g, (_m, _ticks: string, body: string) => {
+  const withCodePlaceholders = sanitized.replace(/(`+)([^\n]*?)\1/g, (_m, _ticks: string, body: string) => {
     const idx = codeTokens.length;
     codeTokens.push(`<code>${escapeHtml(body)}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // 2. Extract markdown links [label](url) before HTML escaping so URLs stay clean.
+  // 2. Extract LaTeX math before links/escaping so brackets/underscores/asterisks inside formulas stay intact.
+  const { text: withMathPlaceholders, tokens: mathTokens } = extractInlineMath(withCodePlaceholders);
+
+  // 3. Extract markdown links [label](url) before HTML escaping so URLs stay clean.
   const linkTokens: string[] = [];
-  const withLinkPlaceholders = withCodePlaceholders.replace(
+  const withLinkPlaceholders = withMathPlaceholders.replace(
     /\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
     (_m, labelRaw: string, targetRaw: string) => {
       const idx = linkTokens.length;
@@ -136,12 +361,14 @@ function renderInline(raw: string, opts: RenderMarkdownOptions): string {
     },
   );
 
-  // 3. Escape remaining raw HTML and apply bold / italic / strikethrough.
+  // 4. Escape remaining raw HTML and apply bold / italic / strikethrough.
   let html = renderSimpleEmphasis(escapeHtml(withLinkPlaceholders));
 
-  // 4. Restore link & code tokens.
+  // 5. Restore link tokens first (in case link labels contain math/code placeholders), then math & code in one pass.
   html = html.replace(/\u0000LINK(\d+)\u0000/g, (_m, i: string) => linkTokens[Number(i)] ?? "");
-  html = html.replace(/\u0000CODE(\d+)\u0000/g, (_m, i: string) => codeTokens[Number(i)] ?? "");
+  html = html.replace(/\u0000(MATH|CODE)(\d+)\u0000/g, (_m, kind: string, i: string) =>
+    kind === "MATH" ? (mathTokens[Number(i)] ?? "") : (codeTokens[Number(i)] ?? ""),
+  );
   return html;
 }
 
@@ -161,6 +388,7 @@ function isBlockStart(lines: string[], idx: number): boolean {
   if (HR_RE.test(line)) return true;
   if (BQ_RE.test(line)) return true;
   if (UL_RE.test(line) || OL_RE.test(line)) return true;
+  if (matchBlockMath(lines, idx) !== null) return true;
   if (line.includes("|") && idx + 1 < lines.length && TABLE_SEP_RE.test(lines[idx + 1])) {
     return true;
   }
@@ -199,6 +427,14 @@ function renderBlocks(lines: string[], opts: RenderMarkdownOptions): string {
       }
       const langAttr = lang ? ` data-lang="${escapeHtml(lang)}"` : "";
       out.push(`<pre${langAttr}><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // Display math block (\[...\], $$...$$, or bare \begin{align*}...\end{align*})
+    const blockMath = matchBlockMath(lines, i);
+    if (blockMath) {
+      out.push(renderLatex(blockMath.expr, true));
+      i = blockMath.nextIdx;
       continue;
     }
 

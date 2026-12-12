@@ -19,6 +19,7 @@ import {
   routingModeLabel,
   statusLabel,
 } from "./i18n";
+import "katex/dist/katex.min.css";
 import "./styles.css";
 import type {
   AssistantBlock,
