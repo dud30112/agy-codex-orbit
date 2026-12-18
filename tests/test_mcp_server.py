@@ -41,7 +41,7 @@ def test_mcp_app_metadata_and_zero_token_visibility(tmp_path: Path) -> None:
         html_path=fake_html,
         data_dir=tmp_path / "plugin-data",
     )
-    assert server.version == "0.1.0"
+    assert server.version == "0.2.0"
 
     async def _verify() -> None:
         tools = await server.list_tools()
@@ -154,6 +154,32 @@ def _write_stale_quota(data_dir: Path, data: dict) -> None:
     (data_dir / "quota_cache.json").write_text(
         json.dumps({"fetched_at": fetched_at, "data": data}), encoding="utf-8",
     )
+
+
+def test_forced_quota_joins_bootstrap_without_blocking_event_loop(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    live = _quota("app_server")
+
+    def query(**kwargs):
+        calls.append(kwargs)
+        started.set()
+        assert release.wait(5)
+        return live
+
+    monkeypatch.setattr("server.main.query_codex_quota", query)
+    server = create_server(sessions_dir=tmp_path / "sessions", data_dir=tmp_path / "data")
+
+    async def verify():
+        await server.call_tool("orbit_bootstrap", {})
+        assert started.wait(2)
+        reads = [asyncio.create_task(server.call_tool("orbit_get_quota", {"force_refresh": True})) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        release.set()
+        assert all(r.structured_content == live for r in await asyncio.gather(*reads))
+        assert len(calls) == 1
+
+    asyncio.run(verify())
 
 
 def test_quota_uses_fresh_disk_and_memory_and_can_force_refresh(tmp_path, monkeypatch) -> None:

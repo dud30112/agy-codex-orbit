@@ -77,6 +77,8 @@ export interface SessionSummary {
   git_branch?: string | null;
   model?: string | null;
   reasoning_effort?: string | null;
+  activity?: string | null;
+  task_started_at?: string | null;
   originator?: string | null;
   status: SessionStatus;
   round_count: number;
@@ -163,6 +165,10 @@ export interface OrbitSettingsResponse {
   quota_guardrail_enabled: boolean;
   quota_guardrail_threshold_pct: number;
   reasoning_effort: ReasoningEffortSetting;
+  quota_warn_5h?: number;
+  quota_warn_7d?: number;
+  weekly_guardrail?: boolean;
+  desktop_sync_enabled?: boolean;
   sync_codex_desktop_sqlite: boolean;
   available_models: ModelCatalogEntry[];
 }
@@ -203,6 +209,7 @@ export interface PruneWorktreesResult {
 }
 
 export interface WorktreeDiffResult {
+  shared?: boolean;
   available: boolean;
   worktree_path?: string | null;
   branch?: string | null;
@@ -309,6 +316,8 @@ export interface QuotaStatus {
   codex: {
     available: boolean;
     source?: string;
+    clear_previous?: boolean;
+    sampled_at?: string | null;
     plan_type?: string | null;
     primary?: QuotaWindow | null;
     secondary?: QuotaWindow | null;
@@ -396,4 +405,17 @@ export interface ProfileOverviewResponse {
   };
   recent_sessions: OverviewSessionRow[];
   hot_files: HotFileEntry[];
+}
+
+export interface Assignment {
+  id: string;
+  title: string;
+  folder: string;
+  cwd: string | null;
+  project: string | null;
+  section: string | null;
+  source: string | null;
+  matched: boolean;
+  problems: string[];
+  choices: Record<string, string>;
 }

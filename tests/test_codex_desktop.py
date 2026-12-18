@@ -337,7 +337,7 @@ def test_quota_query_keeps_live_result_when_cache_write_fails(tmp_path: Path, mo
     monkeypatch.setattr(codex_desktop, "locate_codex_binary", lambda explicit: tmp_path / "codex")
     monkeypatch.setattr(codex_desktop, "_call_app_server_rpc", lambda *args, **kwargs: {})
 
-    quota = query_codex_quota(data_dir=data_dir)
+    quota = query_codex_quota(data_dir=data_dir, codex_home=tmp_path)
     assert quota["codex"]["source"] == "app_server"
     assert read_cached_codex_quota(data_dir=data_dir) == (previous, True)
     assert list(data_dir.iterdir()) == [data_dir / "quota_cache.json"]
@@ -357,6 +357,8 @@ import json, os, sys
 assert os.environ.get("CODEX_HOME") == {str(codex_home)!r}
 for raw in sys.stdin:
     msg = json.loads(raw)
+    with open({str(tmp_path / "rpc.jsonl")!r}, "a", encoding="utf8") as log:
+        print(json.dumps(msg), file=log)
     method = msg.get("method")
     mid = msg.get("id")
     if method == "initialize":
@@ -371,12 +373,10 @@ for raw in sys.stdin:
         print(json.dumps({{"id": mid, "result": {{"project": {{"id": "rpc-proj-1"}}}}}}), flush=True)
     elif method == "thread/metadata/update":
         print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
-    elif method == "threadSection/list":
-        print(json.dumps({{"id": mid, "result": {{"sections": []}}}}), flush=True)
-    elif method == "threadSection/create":
-        print(json.dumps({{"id": mid, "result": {{"section": {{"id": "sec-1"}}}}}}), flush=True)
-    elif method == "thread/section/move":
-        print(json.dumps({{"id": mid, "result": {{}}}}), flush=True)
+    elif method == "thread/read":
+        print(json.dumps({{"id": mid, "result": {{"thread": {{"id": "sess-1", "projectId": "rpc-proj-1"}}}}}}), flush=True)
+    else:
+        raise AssertionError(method)
 """,
         encoding="utf-8",
     )
@@ -404,7 +404,12 @@ for raw in sys.stdin:
     assert spawn_count == 1
     assert res["via_rpc"] is True
     assert res["project_id"] == "rpc-proj-1"
-    assert res["section_id"] == "sec-1"
+    calls = [json.loads(line) for line in (tmp_path / "rpc.jsonl").read_text("utf8").splitlines()]
+    assert [call["method"] for call in calls] == [
+        "initialize", "initialized", "thread/name/set", "project/list", "project/create", "thread/metadata/update", "thread/read",
+    ]
+    assert res["rpc_verified"] is True
+    assert calls[-2]["params"] == {"threadId": "sess-1", "projectId": "rpc-proj-1"}
     assert res["sqlite_synced"] is False
     assert res["title_sync"]["via_rpc"] is True
     # Verify SQLite and rollout were NOT mutated when sync_sqlite=False
@@ -468,7 +473,7 @@ for raw in sys.stdin:
     assert res["warnings"]
     assert res["title_sync"]["via_rpc"] is False
 
-    # Missing binary falls back to writing session_index.jsonl title and records a warning.
+    # Standard mode reports failure without mutating the local session index.
     missing_res = ensure_codex_project_and_bind(
         workspace,
         "sess-2",
@@ -481,7 +486,7 @@ for raw in sys.stdin:
     assert missing_res["bound"] is False
     assert missing_res["title_sync"]["title"] == "agy: 无二进制降级"
     assert missing_res["warnings"]
-    assert "无二进制降级" in (codex_home / "session_index.jsonl").read_text(encoding="utf-8")
+    assert not (codex_home / "session_index.jsonl").exists()
 
 
 def test_ensure_project_and_bind_reports_unbound_when_rpc_and_local_bind_fail(
@@ -512,11 +517,6 @@ def test_ensure_project_and_bind_reports_unbound_when_rpc_and_local_bind_fail(
         codex_desktop,
         "_ensure_project_via_rpc",
         lambda *args, **kwargs: ("pid-rpc-only", False, False, "thread/add failed"),
-    )
-    monkeypatch.setattr(
-        codex_desktop,
-        "_ensure_thread_section_via_rpc",
-        lambda *args, **kwargs: (None, False, None),
     )
     monkeypatch.setattr(
         codex_desktop,
@@ -615,3 +615,62 @@ for raw in sys.stdin:
         {"method": "thread/unarchive", "threadId": "sid-1"},
         {"method": "thread/delete", "threadId": "sid-2"},
     ]
+
+
+def test_paged_projects_match_full_path_and_verify_binding(tmp_path):
+    calls = []
+
+    def invoke(method, args):
+        calls.append(method)
+        if method == "project/list":
+            if not args:
+                return {"data": [{"id": "other", "roots": ["/other/test"]}], "nextCursor": "p2"}
+            return {"data": [{"id": "wanted", "roots": [{"path": str(tmp_path)}]}]}
+        if method == "thread/metadata/update":
+            assert args["projectId"] == "wanted"
+            return {}
+        assert method == "thread/read"
+        return {"thread": {"id": "t", "projectId": "old"}}
+
+    pid, created, verified, warning = codex_desktop._ensure_project_via_rpc(
+        tmp_path, str(tmp_path), "test", "t", allow_create=True, rpc_call=invoke)
+    assert pid == "wanted" and not created and not verified and warning
+    assert calls == ["project/list", "project/list", "thread/metadata/update", "thread/read"]
+
+
+def test_quota_scoped_switch_reconnects_without_sharing_data(tmp_path, monkeypatch):
+    profile = {"userId": "user-A", "account": {"planType": "plus"}}
+    starts = []
+
+    class Fake:
+        def __init__(self, *args, **kwargs):
+            starts.append(True)
+
+        def __enter__(self):
+            return self
+
+        def close(self):
+            pass
+
+        def renew_deadline(self):
+            pass
+
+        def call(self, method, params):
+            if method == "account/read":
+                return profile
+            return {"rateLimits": {"planType": profile["account"]["planType"], "primary": {"usedPercent": 8}}}
+
+    monkeypatch.setattr(codex_desktop, "_AppServerSession", Fake)
+    monkeypatch.setattr(codex_desktop, "locate_codex_binary", lambda _: tmp_path)
+    reader = codex_desktop.QuotaConnection()
+    try:
+        for user, plan in [("user-A", "plus"), ("user-A", "pro"), ("user-B", "pro")]:
+            profile.update(userId=user, account={"planType": plan})
+            data = query_codex_quota(connection=reader, data_dir=tmp_path)
+            assert data["codex"]["plan_type"] == plan
+        assert len(starts) == 3
+        caches = list((tmp_path / "quota").glob("*.json"))
+        assert len(caches) == 3
+        assert all("user-" not in file.read_text() for file in caches)
+    finally:
+        reader.close()

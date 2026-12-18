@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import atexit
 import json
 import os
 import subprocess
@@ -11,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -24,7 +27,10 @@ from mcp import types
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from server.organization import Organizer
 from server.codex_desktop import (
+    prompt_title,
+    QuotaConnection,
     archive_codex_thread,
     batch_codex_thread_action,
     delete_codex_thread,
@@ -37,6 +43,7 @@ from server.codex_desktop import (
 from server.delegation_store import (
     DelegationStore,
     _atomic_write_json,
+    shared_workspace_diff,
     get_session_worktree_diff,
     prune_idle_worktrees,
     remove_session_worktree,
@@ -204,47 +211,54 @@ def create_server(
     )
     mcp = MCPServer(
         name="Codex Orbit",
-        version="0.1.0",
+        version="0.2.0",
     )
     quota_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     quota_refresh_lock = threading.Lock()
-    quota_refresh_in_flight = False
+    quota_pending: Future[dict[str, Any]] | None = None
+    quota_connection = QuotaConnection() if warmup else None
+    if quota_connection:
+        atexit.register(quota_connection.close)
     followup_lock = threading.Lock()
     projects_path = resolved_data_dir / "projects.json"
     projects_lock = threading.Lock()
 
-    def _query_live_quota() -> dict[str, Any]:
-        data = query_codex_quota(
-            codex_home=store.sessions_dir.parent,
-            data_dir=resolved_data_dir,
-            use_cache=False,
-        )
+    def _refresh_quota(*, force: bool = False) -> Future[dict[str, Any]]:
+        # Bootstrap, warmup and overlapping panels share the same live query.
+        nonlocal quota_pending
         with quota_refresh_lock:
-            quota_cache.update(ts=time.monotonic(), data=data)
-        return data
-
-    def _trigger_quota_refresh_async() -> None:
-        def refresh() -> None:
-            nonlocal quota_refresh_in_flight
-            try:
-                _query_live_quota()
-            finally:
-                with quota_refresh_lock:
-                    quota_refresh_in_flight = False
-
-        nonlocal quota_refresh_in_flight
-        with quota_refresh_lock:
-            if quota_refresh_in_flight or (
-                quota_cache["data"] is not None and time.monotonic() - quota_cache["ts"] < QUOTA_MAX_AGE_SECONDS
+            if quota_pending is not None and not quota_pending.done():
+                return quota_pending
+            pending: Future[dict[str, Any]] = Future()
+            if not force and quota_cache["data"] is not None and (
+                time.monotonic() - quota_cache["ts"] < QUOTA_MAX_AGE_SECONDS
             ):
-                return
-            quota_refresh_in_flight = True
+                pending.set_result(quota_cache["data"])
+                return pending
+            quota_pending = pending
+
+        def refresh() -> None:
             try:
-                threading.Thread(target=refresh, daemon=True).start()
-            except RuntimeError:
-                quota_refresh_in_flight = False
+                data = query_codex_quota(
+                    codex_home=store.sessions_dir.parent, data_dir=resolved_data_dir, use_cache=False,
+                    **({"connection": quota_connection} if quota_connection else {}),
+                )
+                with quota_refresh_lock:
+                    quota_cache.update(ts=time.monotonic(), data=data)
+                pending.set_result(data)
+            except Exception as exc:
+                pending.set_exception(exc)
+
+        try:
+            threading.Thread(target=refresh, daemon=True).start()
+        except RuntimeError as exc:
+            pending.set_exception(exc)
+        return pending
 
     def _read_quota_without_live_query() -> tuple[dict[str, Any] | None, bool]:
+        # New panels must establish the active identity before displaying any prior reading.
+        if quota_connection is not None:
+            return None, False
         with quota_refresh_lock:
             memory_data = quota_cache["data"]
             memory_recent = time.monotonic() - quota_cache["ts"] < QUOTA_MAX_AGE_SECONDS
@@ -664,7 +678,7 @@ def create_server(
             resolved = _resolve_workspace_dir(workspace_dir)
         except (OSError, RuntimeError, ValueError) as exc:
             return launch_error(str(exc))
-        effective_title = title.strip() or stripped_prompt.splitlines()[0][:60].rstrip()
+        effective_title = title.strip() or prompt_title(stripped_prompt)
         return launch_delegation(
             workspace_dir=resolved,
             prompt=prompt,
@@ -772,15 +786,12 @@ def create_server(
         meta=APP_ONLY_META,
         structured_output=False,
     )
-    def orbit_get_quota(force_refresh: bool = False) -> types.CallToolResult:
-        if force_refresh:
-            data = _query_live_quota()
-        else:
-            data, is_fresh = _read_quota_without_live_query()
-            if data is None:
-                data = _query_live_quota()
-            elif not is_fresh:
-                _trigger_quota_refresh_async()
+    async def orbit_get_quota(force_refresh: bool = False) -> types.CallToolResult:
+        data, is_fresh = (None, False) if force_refresh else _read_quota_without_live_query()
+        if data is None:
+            data = await asyncio.shield(asyncio.wrap_future(_refresh_quota(force=force_refresh)))
+        elif not is_fresh:
+            _refresh_quota()
         return types.CallToolResult(
             content=[types.TextContent(type="text", text="ok")],
             structured_content=data,
@@ -865,6 +876,10 @@ def create_server(
         quota_guardrail_enabled: bool | None = None,
         quota_guardrail_threshold_pct: int | None = None,
         reasoning_effort: str | None = None,
+        quota_warn_5h: int | None = None,
+        quota_warn_7d: int | None = None,
+        weekly_guardrail: bool | None = None,
+        desktop_sync_enabled: bool | None = None,
         sync_codex_desktop_sqlite: bool | None = None,
     ) -> types.CallToolResult:
         extra_efforts = _catalog_efforts()
@@ -876,6 +891,10 @@ def create_server(
             "quota_guardrail_enabled": quota_guardrail_enabled,
             "quota_guardrail_threshold_pct": quota_guardrail_threshold_pct,
             "reasoning_effort": reasoning_effort,
+            "quota_warn_5h": quota_warn_5h,
+            "quota_warn_7d": quota_warn_7d,
+            "weekly_guardrail": weekly_guardrail,
+            "desktop_sync_enabled": desktop_sync_enabled,
             "sync_codex_desktop_sqlite": sync_codex_desktop_sqlite,
         }
         fields = {name: value for name, value in updates.items() if value is not None}
@@ -888,6 +907,19 @@ def create_server(
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         return settings_result(settings)
+
+    organizer = Organizer(store.sessions_dir.parent, delegation_store)
+
+    @mcp.tool(name="orbit_organization", title="Inspect Desktop assignments",
+              meta=APP_ONLY_META, structured_output=False)
+    async def orbit_organization(
+        session_id: str = "", action: str = "scan", selections: list[dict[str, str]] | None = None, token: str = "",
+    ) -> types.CallToolResult:
+        try:
+            result = await asyncio.to_thread(organizer.run, action, session_id, selections, token)
+        except (ValueError, KeyError, OSError) as exc:
+            raise ToolError(str(exc)) from exc
+        return types.CallToolResult(content=[types.TextContent(type="text", text="ok")], structured_content=result)
 
     @mcp.tool(
         name="orbit_run_doctor",
@@ -920,12 +952,16 @@ def create_server(
     @mcp.tool(
         name="orbit_get_worktree_diff",
         title="Get Codex Orbit session worktree diff",
-        description="App-only tool: inspect git status and unified diff for a session's managed worktree.",
+        description="App-only tool: inspect git status and unified diff for a session's managed worktree or shared workspace.",
         meta=APP_ONLY_META,
         structured_output=False,
     )
     def orbit_get_worktree_diff(session_id: str) -> types.CallToolResult:
-        result = get_session_worktree_diff(delegation_store, session_id.strip())
+        record = delegation_store.get_by_session_id(session_id.strip(), verify_liveness=False)
+        if record and not record.worktree_path and record.isolation_mode == "workspace-write":
+            result = shared_workspace_diff(record)
+        else:
+            result = get_session_worktree_diff(delegation_store, session_id.strip())
         return types.CallToolResult(
             content=[types.TextContent(type="text", text="ok" if result.get("available") else str(result.get("error") or "unavailable"))],
             structured_content=result,
@@ -1287,7 +1323,7 @@ def create_server(
         payload = _session_list_payload(query, limit)
         quota, is_fresh = _read_quota_without_live_query()
         if not is_fresh:
-            _trigger_quota_refresh_async()
+            _refresh_quota()
         payload.update(
             settings=_settings_payload(load_settings(resolved_data_dir, extra_efforts=_catalog_efforts())),
             quota=quota,
@@ -1303,7 +1339,7 @@ def create_server(
     if warmup:
         def _warm_caches() -> None:
             if read_cached_codex_quota(data_dir=resolved_data_dir) is None:
-                _trigger_quota_refresh_async()
+                _refresh_quota()
             store.list_sessions(limit=100)
 
         threading.Thread(target=_warm_caches, daemon=True).start()

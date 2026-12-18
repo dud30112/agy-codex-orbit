@@ -124,6 +124,9 @@ class SessionSummary(BaseModel):
     git_branch: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
+    activity: str | None = None
+    task_started_at: str | None = None
+    indexed_title: bool = False
     originator: str | None = None
     status: SessionStatus = "completed"
     round_count: int = 0

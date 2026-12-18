@@ -41,6 +41,7 @@ def _discover_windows_appx_codex() -> list[Path]:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
                 "(Get-AppxPackage -Name 'OpenAI.Codex*' -ErrorAction SilentlyContinue).InstallLocation",
             ],
             capture_output=True,

@@ -483,3 +483,17 @@ def test_persistent_dynamic_efforts_inherit_model_and_sqlite_toggle(tmp_path: Pa
     )
     assert "-m" not in cmd
     assert 'model_reasoning_effort="persistent"' in cmd
+
+
+def test_weekly_primary_does_not_trigger_five_hour_guardrail():
+    weekly = {"window_minutes": 10080, "remaining_percent": 4}
+    hourly = {"window_minutes": 300, "remaining_percent": 86}
+    assert delegate_cli._remaining_5h({"codex": {"primary": weekly}}) is None
+    assert delegate_cli._remaining_5h({"codex": {"primary": weekly, "secondary": hourly}}) == 86
+
+
+def test_weekly_guardrail_is_opt_in(tmp_path):
+    for enabled in [False, True]:
+        settings = save_settings(tmp_path, weekly_guardrail=enabled, quota_warn_7d=15, quota_guardrail_enabled=False)
+        result = delegate_cli._resolve_settings_route(settings, "silent_best", "complex", "read-only", weekly=4)
+        assert result.guardrail_triggered is enabled

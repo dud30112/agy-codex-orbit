@@ -1,5 +1,6 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
 import type {
+  Assignment,
   ArchiveSessionResult,
   CancelDelegationResult,
   CleanupInvalidSessionsResult,
@@ -49,6 +50,13 @@ function extractPayload<T>(result: ToolCallResultLike): T {
 
 export class OrbitApi {
   constructor(private readonly app: App) {}
+
+  async organization(sessionId = "", action = "scan", selections?: {id:string; choice:string}[], token?: string) {
+    const res = await this.app.callServerTool({
+      name: "orbit_organization", arguments: {session_id: sessionId, action, selections, token},
+    });
+    return extractPayload<{rows?: Assignment[]; lines?: string[]; token?: string}>(res as ToolCallResultLike);
+  }
 
   async bootstrap(
     query = "",
@@ -180,6 +188,10 @@ export class OrbitApi {
     quota_guardrail_enabled?: boolean;
     quota_guardrail_threshold_pct?: number;
     reasoning_effort?: ReasoningEffortSetting;
+    quota_warn_5h?: number;
+    quota_warn_7d?: number;
+    weekly_guardrail?: boolean;
+    desktop_sync_enabled?: boolean;
     sync_codex_desktop_sqlite?: boolean;
   }): Promise<OrbitSettingsResponse> {
     const res = await this.app.callServerTool({

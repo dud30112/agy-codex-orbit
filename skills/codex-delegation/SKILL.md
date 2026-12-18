@@ -60,7 +60,7 @@ description: >-
    - 明确要求 Codex 串行修改代码（如 Codex 改完后端再由 Antigravity 接手前端）时，在当前 Antigravity 工作区目录执行并传入 `--mode workspace-write`。
    - 仅当 Antigravity 与 Codex 需要**同时并行改代码**（或用户明确要求分支/worktree 隔离）时，使用 `--mode worktree`。
 2. **Codex Desktop 项目绑定与 `agy:` 中文标题**：
-   - 每次首轮调用必须传入简短的简体中文标题 `--title "<简洁中文任务名>"`（不要用英文标题）。`delegate_cli.py` 会通过 Codex 官方 `thread/name/set` RPC 自动添加 `agy: ` 前缀并绑定对应工作区的 Codex Desktop 项目。
+   - 每次首轮调用使用能概括对象与目标的简体中文短标题，建议 8 至 20 字。传入 `--title "<简洁中文任务名>"`（不要用英文标题）。`delegate_cli.py` 会通过 Codex 官方 `thread/name/set` RPC 自动添加 `agy: ` 前缀并在启用桌面端同步时绑定对应工作区的 Codex Desktop 项目。续聊时省略 `--title`，除非用户明确要求改名。保持已有侧边栏分组。
 3. **自动弹出右侧面板、零轮询等待与禁止擅自合并/推送**：
    - 通过 `run_command` 启动 `delegate_cli.py`，设置 `WaitMsBeforeAsync: 1000` 与 `NotificationTimeoutSeconds: 600`。
    - **自动打开右侧 Codex Orbit 面板**：在启动 `delegate_cli.py` 的同一轮（或刚转入后台后），直接调用 `call_mcp_tool`（无需额外读取 `open_codex_orbit.json`）：

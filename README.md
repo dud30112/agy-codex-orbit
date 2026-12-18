@@ -7,7 +7,7 @@
   <p>
     <a href="#工作原理"><img src="https://img.shields.io/badge/Antigravity-2.0%20MCP%20App-2563eb?style=flat-square" height="20" alt="Antigravity 2.0 MCP App" /></a>
     <a href="#快速开始"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square" height="20" alt="Windows | macOS | Linux" /></a>
-    <a href="#主要功能"><img src="https://img.shields.io/badge/Version-0.1.0-0ea5e9?style=flat-square" height="20" alt="Version 0.1.0" /></a>
+    <a href="#主要功能"><img src="https://img.shields.io/badge/Version-0.2.0-0ea5e9?style=flat-square" height="20" alt="Version 0.2.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" height="20" alt="MIT License" /></a>
     <a href="https://github.com/dud30112/agy-codex-orbit/actions/workflows/ci.yml"><img src="https://github.com/dud30112/agy-codex-orbit/actions/workflows/ci.yml/badge.svg?branch=main" height="20" alt="CI" /></a>
   </p>
@@ -15,11 +15,22 @@
 
 > **个人 Fork 定制说明**：本仓库维护于 [`dud30112/agy-codex-orbit`](https://github.com/dud30112/agy-codex-orbit)，核心定制为：**仅用户显式触发调用 Codex**、**Antigravity 与 Codex 全程简体中文通信**、**默认 `--mode read-only` 交叉审核并长期留存 `session_id`**，并支持两台电脑一键安装与同步更新（详见 [FORK_GUIDE.md](./FORK_GUIDE.md)）。
 
-**Codex Orbit** 是 Google Antigravity 2.0 的 MCP App 插件。它让你可以在需要时显式调用本地 **OpenAI Codex CLI** 进行方案评审、代码交叉审查或有界委托，同时在 Antigravity 侧边面板实时查看进度、查询 5h/7d 额度，并随时直接向 Codex 追问。
+**Codex Orbit** 是 Google Antigravity 2.0 的 MCP App 插件。它让你可以在需要时显式调用本地 **OpenAI Codex CLI** 进行方案评审、代码交叉审查或有界委托，同时在 Antigravity 侧边面板实时查看进度、查询当前订阅的可用额度，并随时直接向 Codex 追问。
 
 ![Codex Orbit 演示](./assets/screenshots/codex-orbit-demo.gif)
 
 ---
+
+## 0.2.0 更新摘要
+
+| 功能 | 变化 |
+| --- | --- |
+| 项目归属 | 新分发按工作目录关联 Codex 项目，保留用户的侧边栏分组。已有会话可通过「归属诊断」核对目录，在「会话整理」中预览、执行或撤销调整。 |
+| Plus / Pro 额度 | 根据服务返回的实际周期显示余量。面板可见时，运行中每 15 秒刷新，空闲时每 60 秒刷新。切换账户或订阅后可手动刷新。 |
+| 任务跟踪 | 支持置顶、按项目折叠、筛选和排序。会话详情显示最近活动、最新结果和工作区差异。 |
+| 中文与特殊字符 | 结果预览和转发摘要按完整字符截取。Windows 下的 Git 输出与错误日志优先按 UTF-8 读取，必要时尝试系统代码页。 |
+
+升级后，已有分组保持原状。如果旧任务仍在分组里，可先查看[桌面端项目与会话整理](#桌面端项目与会话整理)。
 
 ## 快速开始
 
@@ -118,6 +129,27 @@ Antigravity 会使用**简体中文**编写五段式任务简报：**目标**、
   <img src="./assets/screenshots/sidepane-followup.png" width="380" alt="Codex Orbit 侧边栏与底部直接追问输入框" />
 </p>
 
+### 桌面端项目与会话整理
+
+分发按工作目录完整路径匹配项目，支持分页与多根目录。项目同名时按路径区分，多个项目指向同一路径时提示冲突。插件不自动创建、移入或移出侧边栏分组。首轮优先使用 `--title`，未提供时在本地提取简短主题。续聊省略 `--title` 可保留手动标题。
+
+设置中的桌面端同步支持三种模式。
+
+| 模式 | 同步行为 |
+|---|---|
+| 兼容（默认） | 优先通过 RPC 绑定并回读。仅在绑定失败时尝试本地项目映射，CLI 会话被隐藏时在结束后按需同步本地来源与 rollout 头。 |
+| 标准 | 仅 RPC，失败时报告。部分版本默认隐藏 `exec` 会话。 |
+| 关闭 | 保留分发记录，跳过插件对桌面端的命名和项目同步。 |
+
+在会话详情点击 **归属诊断** 查看项目、分组、实际目录和来源。在设置中打开 **会话整理** 扫描本机分发记录。按需勾选、预览并确认执行。预览五分钟内单次有效。再次扫描可撤销已验证的归属和本地归档修改，恢复分组时组内顺序可能变化。整理回执保存在插件数据目录的 `organization/` 中。目录冲突、重复项目、运行中的分发和失效工作树只提示核查。工作树清理沿用单独入口。找不到桌面会话的分发记录可以单独归档，保留文件。
+
+### 额度、列表与结果
+
+- 点击额度查看订阅、各周期余量、重置时间、来源、更新时间与提醒设置。旁边的刷新按钮立即查询。面板可见时运行中每 15 秒、空闲每 60 秒查询，恢复焦点、打开面板和检测到任务结束时立即刷新。
+- 按实际周期显示 5h、7d 或其他窗口。按账户、工作空间名称和订阅生成匿名缓存键。实时查询失败时只回退到已确认的同一身份缓存，历史数据不用于自动降级。5h 默认 20% 提醒、15% 保护。7d 默认 15% 提醒，可在额度详情中选择同时启用周保护。
+- 侧边栏可按来源筛选、按项目或更新时间和状态排序。☆ 置顶只改变 Orbit 列表。当前目录按钮按已打开的会话或宿主提供的工作区筛选。置顶和项目展开状态在宿主允许时使用面板本地存储。
+- 状态来自任务记录和日志。连续 10 分钟没有新活动仅作提示。等待命令返回表示日志有未结束的命令，独立求解器的进度需看其自身日志。详情页可复制摘要、ID 和路径、查看结果、追问及主动发送摘要。共享工作区差异展示当前 Git 状态，可能包含其他修改。
+
 ### 按剩余额度路由模型
 随附的 `codex-delegation` Skill 负责模型路由与审核约束，可在顶栏或对话中随时切换模式。**默认模型**（`gpt-6.2-sol`）与**升级模型**（`gpt-6.2-astra`）均可在 **⚙ 设置** 中从 `~/.codex/models_cache.json` 自由选择。
 
@@ -170,7 +202,9 @@ Antigravity 会使用**简体中文**编写五段式任务简报：**目标**、
 ## 常见问题
 
 - **`codex_cli` 检查失败**：确认本机已安装并登录 Codex CLI（`codex`），或设置 `CODEX_ORBIT_CODEX_BIN`。
-- **额度显示来自本地缓存**：实时额度优先通过 `codex app-server` 获取；离线或未登录时会自动读取本地会话日志中的最近一次 `rate_limits`。
+- **只显示周额度**。如果服务只返回 7 天窗口，面板只展示这一项。5 小时保护仅在有对应窗口时生效。
+- **额度显示来自本地缓存**。默认配置下，实时查询失败时只显示已确认属于当前账户、工作空间和订阅的缓存。身份无法确认或没有匹配缓存时，面板会显示额度不可用。
+- **Windows 命令输出仍有乱码**。若原始 Codex 日志中已出现 `�`，请将输出程序设为 UTF-8 后重新运行命令。插件无法从替换字符还原原文。
 - **本地开发与测试**：详见 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md) 与 [FORK_GUIDE.md](./FORK_GUIDE.md)。
 
 ## 开源协议

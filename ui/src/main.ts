@@ -4,6 +4,9 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
+import { QuotaPoller, quotaPeriod } from "./quotaPoller";
+import { activity, clipText, orderSessions, readSet, saveSet } from "./sessionView";
+import { panel, showOrganization } from "./organization";
 import { OrbitApi } from "./api";
 import { renderActivityHeatmap } from "./heatmap";
 import { escapeHtml, renderSafeMarkdown } from "./markdown";
@@ -86,6 +89,7 @@ interface UiState {
   reasoningEffort: ReasoningEffortSetting;
   quotaGuardrailEnabled: boolean;
   quotaGuardrailThresholdPct: number;
+  desktopSyncEnabled: boolean;
   syncCodexDesktopSqlite: boolean;
   availableModels: ModelCatalogEntry[];
   settingsOpen: boolean;
@@ -156,7 +160,7 @@ const state: UiState = {
   autoFollow: true,
   showFilesDrawer: false,
   sidebarOpen: false,
-  expandedGroups: new Set<string>(),
+  expandedGroups: readSet("expanded"),
   expandedCommandTurns: new Set<string>(),
   focusRunningPending: false,
   focusRunningTicks: 0,
@@ -178,6 +182,7 @@ const state: UiState = {
   reasoningEffort: "auto",
   quotaGuardrailEnabled: true,
   quotaGuardrailThresholdPct: 15,
+  desktopSyncEnabled: true,
   syncCodexDesktopSqlite: true,
   availableModels: [],
   settingsOpen: false,
@@ -357,7 +362,7 @@ function buildCompactSummary(detail: SessionDetail, turn?: TurnDetail): string {
   if (effort) {
     lines.push(`- **${str.summaryEffort}**: ${effortLabel(effort, loc)}`);
   }
-  lines.push(`- **${str.summaryStatus}**: ${statusLabel(targetTurn ? targetTurn.status : s.status, loc)}`);
+  lines.push(`- **${str.summaryStatus}**: ${turn ? statusLabel(turn.status, loc) : activity(s)}`);
 
   const cmdCount = turn ? turn.command_count : detail.total_commands;
   const files = turn ? turn.changed_files : detail.all_changed_files;
@@ -383,10 +388,7 @@ function buildCompactSummary(detail: SessionDetail, turn?: TurnDetail): string {
       finalBlocks[finalBlocks.length - 1] ??
       targetTurn.assistant_messages[targetTurn.assistant_messages.length - 1];
     if (lastBlock?.text) {
-      const clipped =
-        lastBlock.text.length > 1000
-          ? `${lastBlock.text.slice(0, 1000)}... [truncated]`
-          : lastBlock.text;
+      const clipped = clipText(lastBlock.text, 1000, "... [truncated]");
       lines.push(`\n**${str.summaryConclusion}**:\n${clipped}`);
     } else if (targetTurn.error_reason) {
       lines.push(`\n**${str.summaryAborted}**: ${targetTurn.error_reason}`);
@@ -417,6 +419,11 @@ function showToast(msg: string): void {
     renderToastRoot();
   }, 2600);
 }
+
+const pinned = readSet("pinned");
+let listOrigin = "all";
+let listOrder = "project";
+let workspaceOnly = "";
 
 function groupByProject(
   sessions: SessionSummary[],
@@ -481,11 +488,22 @@ function renderSidebarList(): string {
   }
 
   const isSearching = state.query.trim().length > 0;
-  const groups = groupByProject(state.sessions, state.showArchived ? [] : state.projects);
+  const visible = state.sessions.filter(s =>
+    (!workspaceOnly || normalizePathForMatch(s.project_dir) === workspaceOnly) &&
+    (listOrigin === "all" || (listOrigin === "agy" ? s.is_delegated : !s.is_delegated)));
+  const ordered = orderSessions(visible, pinned, listOrder);
+  const byProject = listOrder === "project";
+  const groups = byProject ? groupByProject(ordered, state.showArchived || workspaceOnly || listOrigin !== "all" ? [] : state.projects)
+    : [{projectDir: "", projectName: listOrder === "status" ? "按状态" : "最近更新",
+        items: ordered, hasRunning: ordered.some(s => s.status === "running")}];
+  if (byProject) groups.sort((a, b) =>
+    Number(b.items.some(s => pinned.has(s.session_id))) - Number(a.items.some(s => pinned.has(s.session_id))) ||
+    Number(b.hasRunning) - Number(a.hasRunning) || a.projectName.localeCompare(b.projectName));
+  if (!groups.length || !byProject && !ordered.length) return `<div class="empty-state">${escapeHtml(str.noMatchingSessions)}</div>`;
 
   return groups
     .map((g) => {
-      const expanded = isSearching || state.showArchived || state.expandedGroups.has(g.projectDir);
+      const expanded = !byProject || isSearching || state.showArchived || state.expandedGroups.has(g.projectDir);
       const itemsHtml = !expanded
         ? ""
         : g.items.length === 0
@@ -526,7 +544,9 @@ function renderSidebarList(): string {
                         <span>${escapeHtml(str.roundsShort(s.round_count))}</span>
                         <span class="meta-time">${escapeHtml(timeText)}</span>
                       </div>
+                      <div class="orbit-row-status">${escapeHtml(activity(s))}${byProject ? "" : " · " + escapeHtml(s.project_name)}</div>
                     </button>
+                    <button class="orbit-pin" type="button" data-pin="${escapeHtml(s.session_id)}" aria-pressed="${pinned.has(s.session_id)}" title="置顶或取消置顶">${pinned.has(s.session_id) ? "★" : "☆"}</button>
                     ${rowActions}
                   </div>`;
               })
@@ -541,7 +561,7 @@ function renderSidebarList(): string {
       return `
         <div class="group-block">
           <div class="group-header-row">
-            <button class="group-header" data-group-dir="${escapeHtml(g.projectDir)}" title="${escapeHtml(g.projectDir)}" type="button" aria-expanded="${expanded}">
+            <button class="group-header" ${!byProject || isSearching || state.showArchived ? "disabled" : ""} data-group-dir="${escapeHtml(g.projectDir)}" title="${escapeHtml(g.projectDir)}" type="button" aria-expanded="${expanded}">
               <span class="group-chevron">${expanded ? "▾" : "▸"}</span>
               <span class="group-name">${escapeHtml(g.projectName)}</span>
               ${runningDot}
@@ -828,14 +848,17 @@ function renderSettingsPopover(): string {
           <select id="sel-guardrail-threshold" class="ctrl-select" aria-label="${escapeHtml(str.guardrailThresholdLabel)}"${state.quotaGuardrailEnabled ? "" : " disabled"}>${thresholdOpts}</select>
         </div>
         <div class="settings-inline-row">
-          <label class="toggle-label" title="${escapeHtml(str.syncDesktopSqliteTip)}">
-            <input id="chk-desktop-sqlite-sync" type="checkbox" ${state.syncCodexDesktopSqlite ? "checked" : ""} />
-            <span>${escapeHtml(str.syncDesktopSqliteLabel)}</span>
-          </label>
+          <label for="sel-desktop-sync">桌面端同步</label>
+          <select id="sel-desktop-sync" class="ctrl-select">
+            <option value="standard" ${state.desktopSyncEnabled && !state.syncCodexDesktopSqlite ? "selected" : ""}>标准 · 仅 RPC</option>
+            <option value="compat" ${state.desktopSyncEnabled && state.syncCodexDesktopSqlite ? "selected" : ""}>兼容 · 必要时写入本地库</option>
+            <option value="off" ${!state.desktopSyncEnabled ? "selected" : ""}>关闭同步</option>
+          </select>
         </div>
       </div>
       <div class="settings-section">
         <div class="settings-actions-row">
+          <button class="action-btn" id="btn-organize" type="button">会话整理</button>
           <button class="action-btn" id="btn-run-doctor" type="button"${state.runningDoctor ? " disabled" : ""}>${escapeHtml(state.runningDoctor ? str.runningDoctor : str.runDoctorBtn)}</button>
           <button class="action-btn" id="btn-prune-worktrees" type="button"${state.pruningWorktrees ? " disabled" : ""}>${escapeHtml(state.pruningWorktrees ? str.pruningWorktrees : str.pruneWorktreesBtn)}${worktreeCount > 0 ? ` (${worktreeCount})` : ""}</button>
           <button class="action-btn" id="btn-cleanup-invalid" type="button"${state.cleaningInvalid ? " disabled" : ""}>${escapeHtml(state.cleaningInvalid ? str.cleaningInvalid : str.cleanupInvalidBtn)}</button>
@@ -849,32 +872,45 @@ function renderQuotaBadge(): string {
   const loc = activeLocale();
   const str = getStrings(loc);
   const q = state.quota?.codex;
-  if (!q || !q.available) return "";
+  const historical = q?.source === "rollout_cache";
+  const source = historical ? str.quotaLog : quotaCached ? str.quotaCache : "Codex App Server";
   const parts: string[] = [];
-  const tipLines: string[] = [];
+  if (q?.plan_type) parts.push(q.plan_type.toUpperCase());
+  const tipLines = ["查看额度详情"];
+  if (quotaBusy) tipLines.push(str.quotaBusy);
+  if (quotaFailed) tipLines.push(str.quotaFailed);
+  if (q?.available) tipLines.push(source);
+  const sampled = Date.parse(q?.sampled_at ?? "");
+  if (Number.isFinite(sampled)) tipLines.push(str.quotaUpdated + " " + new Date(sampled).toLocaleString(loc));
   let warnClass = "";
-  if (q.primary) {
-    parts.push(`5h ${Math.round(q.primary.remaining_percent)}%`);
-    tipLines.push(
-      str.quota5hTip(q.primary.remaining_percent, q.primary.resets_at_local || q.primary.resets_in || "-"),
-    );
-    if (state.quotaGuardrailEnabled && q.primary.remaining_percent < state.quotaGuardrailThresholdPct) {
-      warnClass = q.primary.remaining_percent < 5 ? " critical" : " warn";
-      tipLines.push(str.quotaLowWarning(state.quotaGuardrailThresholdPct));
+  for (const [index, win] of [q?.primary, q?.secondary].entries()) {
+    if (!win) continue;
+    const period = quotaPeriod(win.window_minutes, index === 0);
+    const reset = win.resets_at_local || win.resets_in || "-";
+    const remaining = win.remaining_percent;
+    parts.push(`${period} ${Math.round(remaining)}%`);
+    if (period === "5h" && remaining < quotaLimits.short) warnClass = " warn";
+    if (period === "7d" && remaining < quotaLimits.week && !warnClass) warnClass = " warn";
+    if (period === "5h") {
+      tipLines.push(str.quota5hTip(remaining, reset));
+      if (state.quotaGuardrailEnabled && remaining < state.quotaGuardrailThresholdPct) {
+        warnClass = remaining < 5 ? " critical" : " warn";
+        tipLines.push(str.quotaLowWarning(state.quotaGuardrailThresholdPct));
+      }
+    } else if (period === "7d") {
+      tipLines.push(str.quota7dTip(remaining, reset));
+    } else {
+      tipLines.push(`Codex ${period} · ${remaining}% · ${reset}`);
     }
   }
-  if (q.secondary) {
-    parts.push(`7d ${Math.round(q.secondary.remaining_percent)}%`);
-    tipLines.push(
-      str.quota7dTip(q.secondary.remaining_percent, q.secondary.resets_at_local || q.secondary.resets_in || "-"),
-    );
-  }
-  if (typeof q.reset_credits_available === "number") {
+  if (typeof q?.reset_credits_available === "number") {
     tipLines.push(str.quotaResetCreditsTip(q.reset_credits_available));
   }
   tipLines.push(str.antigravityQuotaNote);
-  if (parts.length === 0) return "";
-  return `<button class="quota-badge${warnClass}" id="btn-refresh-quota" type="button" title="${escapeHtml(tipLines.join("\n"))}">${escapeHtml(parts.join(" · "))}</button>`;
+  if (historical || quotaCached) parts.push(source);
+  const icon = quotaBusy ? "…" : quotaFailed || historical ? "⚠" : "↻";
+  const label = parts.length ? parts.join(" · ") : "5h / 7d";
+  return `<button class="quota-badge${warnClass}" id="btn-quota-info" type="button" aria-busy="${quotaBusy}" title="${escapeHtml(tipLines.join("\n"))}">${escapeHtml(label)}</button><button type="button" id="btn-refresh-quota" class="icon-btn" title="${escapeHtml(str.quotaRefresh)}" aria-label="${escapeHtml(str.quotaRefresh)}">${icon}</button>`;
 }
 
 function renderTopbar(): string {
@@ -912,7 +948,7 @@ function renderTopbar(): string {
       </div>
       <div class="topbar-controls">
         ${renderRoutingSelect()}
-        ${renderQuotaBadge()}
+        <span id="quota-tools">${renderQuotaBadge()}</span>
         ${renderLocaleSelect()}
         ${syncBadgeHtml}
         ${followToggle}
@@ -1418,6 +1454,15 @@ function renderFollowupComposer(d: SessionDetail): string {
     </div>`;
 }
 
+function timing(s: SessionSummary): string {
+  const start = Date.parse(s.task_started_at || s.started_at || "");
+  const parts = [];
+  if (Number.isFinite(start)) parts.push("开始 " + new Date(start).toLocaleString(activeLocale()));
+  if (s.status === "running" && Number.isFinite(start)) parts.push("运行 " + formatDuration(Date.now() - start));
+  if (s.updated_at) parts.push("最后活动 " + formatRelativeTime(s.updated_at, activeLocale()));
+  return parts.join(" · ");
+}
+
 function renderSessionDetailPane(): string {
   const loc = activeLocale();
   const str = getStrings(loc);
@@ -1434,11 +1479,14 @@ function renderSessionDetailPane(): string {
   const canCancel = Boolean(d.summary.active_run_id && d.summary.status === "running");
   const isCancelling = Boolean(canCancel && state.cancellingRunId === d.summary.active_run_id);
 
-  const actionButtons: string[] = [];
+  const actionButtons = ['<button class="action-btn" id="btn-assignment" type="button">归属诊断</button>'];
   if (canCancel) {
     actionButtons.push(
       `<button class="action-btn danger" id="btn-cancel-run" type="button" ${isCancelling ? "disabled" : ""}>${escapeHtml(isCancelling ? str.cancelling : str.cancelTask)}</button>`,
     );
+  }
+  if (!d.summary.worktree_path && d.summary.isolation_mode === "workspace-write" && d.summary.is_delegated) {
+    actionButtons.push('<button class="action-btn" id="btn-worktree-diff">工作区差异</button>');
   }
   if (d.summary.worktree_path) {
     actionButtons.push(
@@ -1447,6 +1495,17 @@ function renderSessionDetailPane(): string {
     actionButtons.push(
       `<button class="action-btn" id="btn-remove-worktree" type="button" ${canCancel || state.removingWorktree ? "disabled" : ""}>${escapeHtml(state.removingWorktree ? str.removingWorktree : str.removeWorktreeBtn)}</button>`,
     );
+  }
+  actionButtons.push(
+    '<button class="action-btn" id="btn-copy-id">复制 ID</button>',
+    '<button class="action-btn" id="btn-copy-folder">复制目录</button>',
+    '<button class="action-btn" id="btn-copy-summary">复制摘要</button>',
+  );
+  const latest = d.turns.at(-1);
+  const resultText = latest?.error_reason || latest?.assistant_messages.filter(b => b.phase !== "commentary").at(-1)?.text || "";
+  if (latest && !canCancel) {
+    if (resultText || latest.full_output_path) actionButtons.push('<button class="action-btn" id="btn-read-result">查看结果</button>');
+    if (!d.summary.archived) actionButtons.push('<button class="action-btn" id="btn-ask-again">继续追问</button>');
   }
   const isArchived = Boolean(d.summary.archived);
   const isBusy = state.sessionActionBusyId === d.summary.session_id;
@@ -1509,7 +1568,7 @@ function renderSessionDetailPane(): string {
           <div class="doc-props">
             <span class="status-pill ${d.summary.status}">
               <span class="dot dot-inline ${d.summary.status}"></span>
-              <span>${escapeHtml(statusLabel(d.summary.status, loc))}</span>
+              <span id="orbit-phase">${escapeHtml(activity(d.summary))}</span>
             </span>
             ${effortPill}
             <span class="metric">${escapeHtml(str.roundsLabel)} <strong>${d.turns.length}</strong></span>
@@ -1520,6 +1579,8 @@ function renderSessionDetailPane(): string {
             <span class="metric">${escapeHtml(str.durationLabel)} <strong>${formatDuration(totalDurationMs || d.summary.duration_ms)}</strong></span>
             ${actionButtons.length > 0 ? `<div class="summary-actions">${actionButtons.join("")}</div>` : ""}
           </div>
+          <div class="orbit-timing" id="orbit-timing">${escapeHtml(timing(d.summary))}</div>
+          ${!canCancel && resultText ? `<div class="orbit-result"><strong>${latest?.error_reason ? "异常信息" : "最新结果"}</strong> ${escapeHtml(clipText(resultText, 240))}</div>` : ""}
           ${isArchived ? `<div class="archived-banner">${escapeHtml(str.archivedBanner)}</div>` : ""}
           ${filesDrawer}
         </div>
@@ -1667,7 +1728,8 @@ function renderOrbitModal(): string {
           : statusLines.length === 0 && unmergedCommits.length === 0
             ? `<div class="orbit-modal-sub">${escapeHtml(str.worktreeDiffEmpty)}</div>`
             : "";
-        bodyHtml = `${unmergedHtml}${statusHtml}${truncHtml}${diffHtml}`;
+        const shared = m.data.shared ? '<div class="newer-model-banner">当前工作目录的 Git 差异，可能包含其他改动。未跟踪文件只列名称。</div>' : "";
+        bodyHtml = `${shared}${unmergedHtml}${statusHtml}${truncHtml}${diffHtml}`;
       }
     }
     const subTitle = [m.data?.branch ? `@${m.data.branch}` : "", m.data?.worktree_path || ""]
@@ -1678,7 +1740,7 @@ function renderOrbitModal(): string {
         <div class="orbit-modal worktree-diff-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(str.worktreeDiffTitle)}">
           <div class="orbit-modal-header">
             <div class="orbit-modal-title-wrap">
-              <h3>${escapeHtml(str.worktreeDiffTitle)}</h3>
+              <h3>${m.data?.shared ? "工作区差异" : escapeHtml(str.worktreeDiffTitle)}</h3>
               ${subTitle ? `<span class="orbit-modal-sub" title="${escapeHtml(subTitle)}">${escapeHtml(subTitle)}</span>` : ""}
             </div>
             <button id="btn-close-orbit-modal" class="icon-btn" type="button" aria-label="${escapeHtml(str.closeBtn)}">×</button>
@@ -1957,21 +2019,21 @@ function copyTextFallback(text: string): boolean {
   }
 }
 
-async function handleCopyPath(filePath: string): Promise<void> {
+async function handleCopyPath(filePath: string, notice?: string): Promise<void> {
   const str = getStrings(activeLocale());
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(filePath);
-      showToast(str.toastPathCopied);
+      showToast(notice || str.toastPathCopied);
       return;
     }
   } catch {
     // Fall back to execCommand copy in sandboxed webviews.
   }
   if (copyTextFallback(filePath)) {
-    showToast(str.toastPathCopied);
+    showToast(notice || str.toastPathCopied);
   } else {
-    showToast(str.toastCopyPathFailed(filePath));
+    showToast(notice ? "复制失败" : str.toastCopyPathFailed(filePath));
   }
 }
 
@@ -2037,6 +2099,10 @@ function applySettingsSnapshot(s: {
   reasoning_effort?: ReasoningEffortSetting;
   quota_guardrail_enabled?: boolean;
   quota_guardrail_threshold_pct?: number;
+  quota_warn_5h?: number;
+  quota_warn_7d?: number;
+  weekly_guardrail?: boolean;
+  desktop_sync_enabled?: boolean;
   sync_codex_desktop_sqlite?: boolean;
   available_models?: ModelCatalogEntry[];
 }): void {
@@ -2074,6 +2140,13 @@ function applySettingsSnapshot(s: {
     s.quota_guardrail_threshold_pct !== state.quotaGuardrailThresholdPct
   ) {
     state.quotaGuardrailThresholdPct = s.quota_guardrail_threshold_pct;
+    detailDirty = true;
+  }
+  if (s.quota_warn_5h !== undefined) quotaLimits.short = s.quota_warn_5h;
+  if (s.quota_warn_7d !== undefined) quotaLimits.week = s.quota_warn_7d;
+  if (s.weekly_guardrail !== undefined) quotaLimits.protectWeek = s.weekly_guardrail;
+  if (s.desktop_sync_enabled !== undefined && state.desktopSyncEnabled !== s.desktop_sync_enabled) {
+    state.desktopSyncEnabled = s.desktop_sync_enabled;
     detailDirty = true;
   }
   if (
@@ -2136,6 +2209,10 @@ async function handleUpdateSettings(patch: {
   reasoning_effort?: ReasoningEffortSetting;
   quota_guardrail_enabled?: boolean;
   quota_guardrail_threshold_pct?: number;
+  quota_warn_5h?: number;
+  quota_warn_7d?: number;
+  weekly_guardrail?: boolean;
+  desktop_sync_enabled?: boolean;
   sync_codex_desktop_sqlite?: boolean;
 }): Promise<void> {
   if (!api) return;
@@ -2177,6 +2254,8 @@ async function handleUpdateSettings(patch: {
       state.reasoningEffort = updated.reasoning_effort ?? state.reasoningEffort;
       state.quotaGuardrailEnabled = updated.quota_guardrail_enabled;
       state.quotaGuardrailThresholdPct = updated.quota_guardrail_threshold_pct;
+      applySettingsSnapshot(updated);
+      state.desktopSyncEnabled = updated.desktop_sync_enabled !== false;
       state.syncCodexDesktopSqlite = updated.sync_codex_desktop_sqlite;
       detailDirty = true;
       render();
@@ -2582,6 +2661,15 @@ function mountShell(): void {
           <button id="tab-sessions-active" class="sidebar-tab active" type="button" role="tab" aria-selected="true">${escapeHtml(str.tabActiveSessions)}</button>
           <button id="tab-sessions-archived" class="sidebar-tab" type="button" role="tab" aria-selected="false">${escapeHtml(str.tabArchivedSessions(state.archivedCount))}</button>
         </div>
+        <div class="orbit-filters">
+          <select class="ctrl-select" id="orbit-origin" aria-label="会话来源">
+            <option value="all">全部来源</option><option value="agy">分发任务</option><option value="direct">直接对话</option>
+          </select>
+          <select class="ctrl-select" id="orbit-order" aria-label="会话排序">
+            <option value="project">按项目</option><option value="updated">最近更新</option><option value="status">按状态</option>
+          </select>
+          <button type="button" id="orbit-here" class="action-btn" aria-pressed="false" title="只看当前工作目录">当前</button>
+        </div>
         <div id="session-groups" class="session-groups"></div>
       </aside>
       <main id="main-pane" class="main"></main>
@@ -2634,9 +2722,43 @@ function mountShell(): void {
     }, 0);
   });
 
+  document.getElementById("orbit-origin")?.addEventListener("change", ev => {
+    listOrigin = (ev.target as HTMLSelectElement).value;
+    listDirty = true;
+    render();
+  });
+  document.getElementById("orbit-order")?.addEventListener("change", ev => {
+    listOrder = (ev.target as HTMLSelectElement).value;
+    listDirty = true;
+    render();
+  });
+  document.getElementById("orbit-here")?.addEventListener("click", ev => {
+    const dir = state.detail?.summary.project_dir || state.preferredWorkspace;
+    if (!dir && !workspaceOnly) {showToast("请先打开会话或从工作目录打开面板"); return;}
+    workspaceOnly = workspaceOnly ? "" : normalizePathForMatch(dir);
+    if (workspaceOnly && dir) {
+      state.expandedGroups.add(dir);
+      saveSet("expanded",state.expandedGroups);
+    }
+    const button = ev.currentTarget as HTMLButtonElement;
+    button.setAttribute("aria-pressed", String(Boolean(workspaceOnly)));
+    button.title = workspaceOnly ? "取消筛选 · " + workspaceOnly : "只看当前工作目录";
+    listDirty = true;
+    render();
+  });
+
   document.getElementById("session-groups")?.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
     if (!target) return;
+    const pin = target.closest<HTMLElement>("[data-pin]")?.dataset.pin;
+    if (pin) {
+      if (pinned.has(pin)) pinned.delete(pin);
+      else pinned.add(pin);
+      saveSet("pinned", pinned);
+      listDirty = true;
+      render();
+      return;
+    }
     const newChatBtn = target.closest<HTMLElement>("[data-new-chat-dir]");
     if (newChatBtn) {
       const dir = newChatBtn.dataset.newChatDir || "";
@@ -2657,6 +2779,7 @@ function mountShell(): void {
       const dir = groupBtn.dataset.groupDir || "";
       if (state.expandedGroups.has(dir)) state.expandedGroups.delete(dir);
       else state.expandedGroups.add(dir);
+      saveSet("expanded",state.expandedGroups);
       listDirty = true;
       render();
       return;
@@ -2762,6 +2885,40 @@ function mountShell(): void {
       );
       return;
     }
+    if (state.detail) {
+      const d = state.detail;
+      if (target.closest("#btn-copy-id")) {void handleCopyPath(d.summary.session_id, "已复制会话 ID"); return;}
+      if (target.closest("#btn-copy-folder")) {void handleCopyPath(d.summary.project_dir); return;}
+      if (target.closest("#btn-copy-summary")) {void handleCopyPath(buildCompactSummary(d), "已复制摘要"); return;}
+      if (target.closest("#btn-ask-again")) {document.getElementById("followup-input")?.focus(); return;}
+      if (target.closest("#btn-read-result")) {
+        const turn = d.turns.at(-1);
+        const dialog = panel("最新执行结果");
+        const section = dialog.querySelector("section")!;
+        section.style.whiteSpace = "pre-wrap";
+        section.textContent = [turn?.error_reason, ...(turn?.assistant_messages.filter(b => b.phase !== "commentary").map(b => b.text) || [])].filter(Boolean).join("\n\n");
+        const file = turn?.full_output_path;
+        if (file) {
+          const btn = document.createElement("button");
+          btn.className = "action-btn";
+          btn.textContent = "打开完整输出";
+          btn.onclick = () => {dialog.close(); void handleOpenFile(file);};
+          section.prepend(btn);
+        }
+        return;
+      }
+    }
+    if (target.closest("#btn-organize") && api) {
+      state.settingsOpen = false;
+      detailDirty = true;
+      render();
+      void showOrganization(api, "", () => void refreshSessions(false));
+      return;
+    }
+    if (target.closest("#btn-assignment") && api && state.detail) {
+      void showOrganization(api, state.detail.summary.session_id, () => void refreshSessions(true));
+      return;
+    }
     if (target.closest("#btn-attach-summary")) {
       void handleAttachSummary();
       return;
@@ -2770,8 +2927,12 @@ function mountShell(): void {
       void handleSendSummary();
       return;
     }
+    if (target.closest("#btn-quota-info")) {
+      showQuotaDetail();
+      return;
+    }
     if (target.closest("#btn-refresh-quota")) {
-      void refreshQuota(true);
+      void quotaPoller.refresh();
       return;
     }
     if (target.closest("#btn-settings")) {
@@ -2958,8 +3119,9 @@ function mountShell(): void {
       }
       return;
     }
-    if (target.id === "chk-desktop-sqlite-sync" && "checked" in target) {
-      void handleUpdateSettings({ sync_codex_desktop_sqlite: target.checked });
+    if (target.id === "sel-desktop-sync") {
+      void handleUpdateSettings({ desktop_sync_enabled: target.value !== "off",
+        sync_codex_desktop_sqlite: target.value === "compat" });
       return;
     }
     if (target.id === "sel-followup-model") {
@@ -3321,6 +3483,7 @@ function applySessionsSnapshot(res: {
   const nextRunning = res.sessions.filter((s) => s.status === "running");
   const newlyRunning = nextRunning.filter((s) => !prevRunningIds.has(s.session_id));
 
+  const finished = res.sessions.some((s) => prevRunningIds.has(s.session_id) && s.status !== "running");
   state.sessions = res.sessions;
   state.projects = res.projects ?? [];
   if (typeof res.archived_count === "number") {
@@ -3329,6 +3492,7 @@ function applySessionsSnapshot(res: {
   state.sessionsDir = res.sessions_dir;
   state.sessionsDirExists = res.sessions_dir_exists;
   state.seenRunningIds = new Set(nextRunning.map((s) => s.session_id));
+  updateQuotaActivity(finished);
   state.syncState = "live";
   state.syncError = null;
   listDirty = true;
@@ -3420,6 +3584,10 @@ async function pollActiveDetail(): Promise<void> {
 
   if (delta.session_id && delta.session_id !== sid) {
     state.selectedSessionId = delta.session_id;
+    if (pinned.delete(sid)) {
+      pinned.add(delta.session_id);
+      saveSet("pinned", pinned);
+    }
     state.seenRunningIds.add(delta.session_id);
     const oldPrefix = `${sid}:`;
     const newPrefix = `${delta.session_id}:`;
@@ -3435,6 +3603,7 @@ async function pollActiveDetail(): Promise<void> {
     }
   }
 
+  const wasRunning = state.detail.summary.status === "running";
   if (delta.reset) {
     state.detail = {
       ...state.detail,
@@ -3479,6 +3648,9 @@ async function pollActiveDetail(): Promise<void> {
       state.sessions[idx] = delta.summary;
       listDirty = true;
     }
+    const finished = wasRunning && delta.summary.status !== "running";
+    if (finished) state.seenRunningIds.delete(delta.summary.session_id);
+    updateQuotaActivity(finished);
   }
   detailDirty = true;
   render(true);
@@ -3499,15 +3671,97 @@ function scheduleNextPoll(): void {
   }, delayMs);
 }
 
-async function refreshQuota(forceRefresh = false): Promise<void> {
+const quotaLimits = {short: 20, week: 15, protectWeek: false};
+
+function paintQuotaDetail(): void {
+  const root = document.getElementById("quota-detail");
+  if (!root) return;
+  const q = state.quota?.codex;
+  const stamp = Date.parse(q?.sampled_at || "");
+  const origin = quotaCached ? "本地缓存" : q?.source === "rollout_cache" ? "会话日志" : q?.available ? "App Server" : "暂无数据";
+  const contents = [q?.primary, q?.secondary].map((win, index) => {
+    if (!win) return "";
+    const label = quotaPeriod(win.window_minutes, !index);
+    const pct = Math.max(0, Math.min(100, win.remaining_percent));
+    const threshold = label === "5h" ? quotaLimits.short : label === "7d" ? quotaLimits.week : 0;
+    const tone = quotaCached || quotaFailed || q?.source === "rollout_cache" ? "fg-3"
+      : pct < 5 ? "fg-danger" : pct < threshold ? "fg-warning" : "fg-success";
+    return `<article><strong>${escapeHtml(label)} · 剩余 ${pct}%</strong>
+      <progress value="${pct}" max="100" style="accent-color:var(--${tone})"></progress>
+      重置时间　${escapeHtml(win.resets_at_local || win.resets_in || "未知")}</article>`;
+  }).join("");
+  root.innerHTML = `<strong>${escapeHtml((q?.plan_type || "Codex").toUpperCase())}</strong>
+    · ${origin} · ${quotaBusy ? "刷新中" : quotaFailed ? "实时查询失败" : "更新于"}
+    ${Number.isFinite(stamp) ? escapeHtml(new Date(stamp).toLocaleString(activeLocale())) : ""}
+    ${contents || "<p>暂无可用额度窗口</p>"}`;
+}
+
+function showQuotaDetail(): void {
+  const dialog = panel("额度与提醒");
+  const body = dialog.querySelector("section")!;
+  const setting = (label: string, id: string, value: number) =>
+    `<label>${label}<input id="${id}" type="number" min="5" max="50" required value="${value}">%</label>`;
+  body.innerHTML = `<div id="quota-detail"></div>
+    <button class="action-btn" id="quota-now">立即刷新</button>
+    <form><article>
+      ${setting("5h 提醒", "short-limit", quotaLimits.short)}
+      ${setting("7d 提醒", "week-limit", quotaLimits.week)}
+      <label><input id="week-protect" type="checkbox" ${quotaLimits.protectWeek ? "checked" : ""}>7d 低于提醒阈值时也启用降级保护</label>
+      <small>默认仅提醒。保护适用于极致模式的自动选模，手动指定模型保持不变。</small>
+    </article><button class="action-btn">保存额度设置</button></form>`;
+  paintQuotaDetail();
+  body.querySelector<HTMLButtonElement>("#quota-now")!.onclick = () => void quotaPoller.refresh();
+  const get = (selector: string) => body.querySelector<HTMLInputElement>(selector)!;
+  body.querySelector("form")!.onsubmit = (ev) => {
+    ev.preventDefault();
+    void handleUpdateSettings({quota_warn_5h: get("#short-limit").valueAsNumber,
+      quota_warn_7d: get("#week-limit").valueAsNumber, weekly_guardrail: get("#week-protect").checked});
+    dialog.close();
+  };
+}
+
+let quotaBusy = false;
+let quotaFailed = false;
+let quotaCached = false;
+
+function updateQuotaBadge(): void {
+  const badge = document.getElementById("quota-tools");
+  if (badge) badge.innerHTML = renderQuotaBadge();
+  paintQuotaDetail();
+}
+
+const quotaPoller = new QuotaPoller(async () => {
   if (!api) return;
+  quotaBusy = true;
+  updateQuotaBadge();
   try {
-    state.quota = await api.getQuota(forceRefresh);
-    detailDirty = true;
-    render();
+    const result = await api.getQuota(true);
+    const q = result.codex;
+    quotaFailed = !q.available || !(q.primary || q.secondary);
+    if (q.clear_previous) state.quota = null;
+    if (!quotaFailed) {
+      // Never replace a newer live reading with an older log entry.
+      const previous = Date.parse(state.quota?.codex.sampled_at ?? "");
+      const incoming = Date.parse(q.sampled_at ?? "");
+      if (q.source === "rollout_cache" && Number.isFinite(previous) && !(incoming >= previous)) {
+        quotaFailed = true;
+      } else {
+        state.quota = result;
+        quotaCached = q.source === "account_cache";
+        quotaFailed = quotaCached;
+      }
+    }
   } catch {
-    // Non-fatal: quota pill stays hidden when unavailable.
+    quotaFailed = true;
+  } finally {
+    quotaBusy = false;
+    updateQuotaBadge();
   }
+});
+
+function updateQuotaActivity(finished = false): void {
+  quotaPoller.activity(state.detail?.summary.status === "running" ||
+    state.sessions.some((s) => s.status === "running"), finished);
 }
 
 async function runPollTick(): Promise<void> {
@@ -3527,15 +3781,18 @@ async function runPollTick(): Promise<void> {
     if (!state.selectedSessionId && pollTick % 5 === 0) {
       await refreshProfileOverview();
     }
-    if (pollTick % 25 === 0) {
-      await refreshQuota(false);
-    }
   } catch (err) {
     state.syncState = "error";
     state.syncError = err instanceof Error ? err.message : String(err);
     detailDirty = true;
     render();
   } finally {
+    if (state.detail) {
+      const time = document.getElementById("orbit-timing");
+      const phase = document.getElementById("orbit-phase");
+      if (time) time.textContent = timing(state.detail.summary);
+      if (phase) phase.textContent = activity(state.detail.summary);
+    }
     pollInFlight = false;
     scheduleNextPoll();
   }
@@ -3577,7 +3834,7 @@ async function boot(): Promise<void> {
   mountShell();
   render();
 
-  const app = new App({ name: "Codex Orbit", version: "0.1.0" }, {});
+  const app = new App({ name: "Codex Orbit", version: "0.2.0" }, {});
   appInstance = app;
   api = new OrbitApi(app);
 
@@ -3617,6 +3874,7 @@ async function boot(): Promise<void> {
   app.ontoolresult = (result) => {
     const sc = (result as { structuredContent?: OpenOrbitBootstrap }).structuredContent;
     applyBootstrap(sc);
+    quotaPoller.wake();
   };
 
   await app.connect();
@@ -3633,8 +3891,7 @@ async function boot(): Promise<void> {
   state.canUpdateContext = Boolean(caps?.updateModelContext);
 
   const includeOverview = !state.selectedSessionId && !state.focusRunningPending;
-  let bootQuotaStale = false;
-  let bootHasQuota = false;
+
   try {
     const res = await api.bootstrap(
       state.query,
@@ -3646,10 +3903,9 @@ async function boot(): Promise<void> {
     applySettingsSnapshot(res.settings);
     if (res.quota) {
       state.quota = res.quota;
-      bootHasQuota = true;
+      quotaCached = true;
       detailDirty = true;
     }
-    bootQuotaStale = Boolean(res.quota_stale);
     if (res.overview) {
       state.overview = res.overview;
       detailDirty = true;
@@ -3661,6 +3917,13 @@ async function boot(): Promise<void> {
     detailDirty = true;
     render();
   }
+
+  const syncVisibility = () => quotaPoller.setVisible(!document.hidden);
+  document.addEventListener("visibilitychange", syncVisibility);
+  window.addEventListener("focus", () => quotaPoller.wake());
+  window.addEventListener("pageshow", syncVisibility);
+  window.addEventListener("pagehide", () => quotaPoller.setVisible(false));
+  syncVisibility();
 
   if (state.selectedSessionId) {
     await selectSession(state.selectedSessionId);
@@ -3677,9 +3940,7 @@ async function boot(): Promise<void> {
     render();
   }
 
-  if (bootQuotaStale || !bootHasQuota) {
-    void refreshQuota(false);
-  }
+  updateQuotaActivity();
   scheduleNextPoll();
 }
 

@@ -110,7 +110,7 @@ import os
 import sys
 
 initialize = json.loads(sys.stdin.readline())
-assert initialize["params"]["clientInfo"]["version"] == "0.1.0"
+assert initialize["params"]["clientInfo"]["version"] == "0.2.0"
 print(json.dumps({"id": initialize["id"], "result": {}}), flush=True)
 assert json.loads(sys.stdin.readline())["method"] == "initialized"
 request = json.loads(sys.stdin.readline())
@@ -136,6 +136,40 @@ print(json.dumps({
     assert quota["codex"]["primary"]["remaining_percent"] == 5
     assert quota["codex"]["primary"]["resets_at"] is None
     assert quota["antigravity"]["note"] == "Check the Antigravity account panel for quota details."
+
+
+def test_quota_connection_reuses_process_then_reopens_after_close(tmp_path, monkeypatch):
+    stub = tmp_path / "quota.py"
+    stub.write_text("""
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        print(json.dumps({"id": msg["id"], "result": {"rateLimits": {"primary": {"usedPercent": 5}}}}), flush=True)
+""", encoding="utf8")
+    processes = []
+    popen = subprocess.Popen
+
+    def spawn(cmd, **kwargs):
+        processes.append(popen([sys.executable, "-u", str(stub)], **kwargs))
+        return processes[-1]
+
+    monkeypatch.setattr(codex_desktop.subprocess, "Popen", spawn)
+    connection = codex_desktop.QuotaConnection()
+    try:
+        for _ in range(2):
+            result = codex_desktop.query_codex_quota(
+                codex_bin=sys.executable, codex_home=tmp_path, connection=connection,
+            )
+            assert result["codex"]["sampled_at"]
+            assert result["codex"]["primary"]["remaining_percent"] == 95
+        assert len(processes) == 1
+        connection.close()
+        assert processes[0].poll() is not None
+        connection.read(sys.executable, tmp_path)
+        assert len(processes) == 2
+    finally:
+        connection.close()
 
 
 def test_quota_rpc_timeout_applies_when_process_sends_no_lines(monkeypatch):

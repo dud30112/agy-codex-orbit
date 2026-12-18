@@ -107,6 +107,12 @@ export interface Strings {
   delegatedByTip: (src: string) => string;
   roundTag: (n: number, delegated: boolean) => string;
   roundsShort: (n: number) => string;
+  quotaRefresh: string;
+  quotaBusy: string;
+  quotaFailed: string;
+  quotaLog: string;
+  quotaCache: string;
+  quotaUpdated: string;
   quota5hTip: (rem: number, reset: string) => string;
   quota7dTip: (rem: number, reset: string) => string;
   quotaResetCreditsTip: (n: number) => string;
@@ -317,6 +323,12 @@ const ZH_CN: Strings = {
   delegatedByTip: (src) => `由 ${src} 派单`,
   roundTag: (n, delegated) => (delegated ? `第 ${n} 轮派单` : `第 ${n} 轮`),
   roundsShort: (n) => `${n} 轮`,
+  quotaRefresh: "点击刷新额度",
+  quotaBusy: "刷新中",
+  quotaFailed: "上次刷新失败",
+  quotaLog: "会话日志",
+  quotaCache: "缓存",
+  quotaUpdated: "更新时间",
   quota5hTip: (rem, reset) => `Codex 5h 剩余 ${rem}%（重置：${reset}）`,
   quota7dTip: (rem, reset) => `Codex 7d 剩余 ${rem}%（重置：${reset}）`,
   quotaResetCreditsTip: (n) => `可用额度重置券：${n}`,
@@ -528,6 +540,12 @@ const ZH_TW: Strings = {
   delegatedByTip: (src) => `由 ${src} 派單`,
   roundTag: (n, delegated) => (delegated ? `第 ${n} 輪派單` : `第 ${n} 輪`),
   roundsShort: (n) => `${n} 輪`,
+  quotaRefresh: "點擊重新整理額度",
+  quotaBusy: "更新中",
+  quotaFailed: "上次更新失敗",
+  quotaLog: "工作階段記錄",
+  quotaCache: "快取",
+  quotaUpdated: "更新時間",
   quota5hTip: (rem, reset) => `Codex 5h 剩餘 ${rem}%（重置：${reset}）`,
   quota7dTip: (rem, reset) => `Codex 7d 剩餘 ${rem}%（重置：${reset}）`,
   quotaResetCreditsTip: (n) => `可用額度重置券：${n}`,
@@ -739,6 +757,12 @@ const EN: Strings = {
   delegatedByTip: (src) => `Delegated by ${src}`,
   roundTag: (n, delegated) => (delegated ? `Round ${n} · Delegated` : `Round ${n}`),
   roundsShort: (n) => (n === 1 ? "1 round" : `${n} rounds`),
+  quotaRefresh: "Click to refresh quota",
+  quotaBusy: "Refreshing",
+  quotaFailed: "Last refresh failed",
+  quotaLog: "Session log",
+  quotaCache: "Cache",
+  quotaUpdated: "Updated",
   quota5hTip: (rem, reset) => `Codex 5h remaining: ${rem}% (resets ${reset})`,
   quota7dTip: (rem, reset) => `Codex 7d remaining: ${rem}% (resets ${reset})`,
   quotaResetCreditsTip: (n) => `Available reset credits: ${n}`,
@@ -950,6 +974,12 @@ const JA: Strings = {
   delegatedByTip: (src) => `${src} から依頼`,
   roundTag: (n, delegated) => (delegated ? `第 ${n} 回・依頼` : `第 ${n} 回`),
   roundsShort: (n) => `${n}回`,
+  quotaRefresh: "クリックして残量を更新",
+  quotaBusy: "更新中",
+  quotaFailed: "前回の更新に失敗",
+  quotaLog: "セッションログ",
+  quotaCache: "キャッシュ",
+  quotaUpdated: "更新時刻",
   quota5hTip: (rem, reset) => `Codex 5h 残り ${rem}%（リセット: ${reset}）`,
   quota7dTip: (rem, reset) => `Codex 7d 残り ${rem}%（リセット: ${reset}）`,
   quotaResetCreditsTip: (n) => `利用可能なリセットクレジット: ${n}`,
